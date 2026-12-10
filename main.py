@@ -1,49 +1,33 @@
 """
 GSC InsightHub — SEO analytics tool with Google Search Console data.
-OAuth fixed: offline access, refresh token, PKCE verifier persisted via OAuth state param.
+OAuth: offline access, refresh token, PKCE verifier persisted via OAuth state param.
+
+UI lives here; data access is in gsc_api.py and the analysis in gsc_analysis.py.
 """
 
 import base64
-import concurrent.futures
 import io
-import itertools
 import json
+import math
 import re
 import secrets
-import time
 import zipfile
-from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, timedelta
+from typing import Literal
 
-import altair as alt
-import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
-import requests
 import streamlit as st
-import streamlit.components.v1 as components
-from bs4 import BeautifulSoup
 from google.auth.transport.requests import Request
-from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
-from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from sklearn.cluster import KMeans
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics import silhouette_score
-from streamlit_extras.metric_cards import style_metric_cards
-from streamlit_option_menu import option_menu
-from streamlit_raw_echarts import JsCode, st_echarts
 
-# ---------------------------------------------------------------------------
-# Page configuration
-# ---------------------------------------------------------------------------
+import gsc_analysis as ga
+import gsc_api as api
+
 st.set_page_config(
-    page_title="GSC InsightHub: SEO analytic tool with GSC data — Cristiano Caggiula",
-    page_icon="🔍",
+    page_title="GSC InsightHub · SEO analytics with Search Console data",
+    page_icon=":material/query_stats:",
     layout="wide",
 )
 
@@ -123,6 +107,25 @@ def _decode_oauth_state(state: str) -> str | None:
         return None
 
 
+def render_login(auth_url: str) -> None:
+    _, center, _ = st.columns([1, 2, 1])
+    with center:
+        st.space("large")
+        st.title("GSC InsightHub", icon=":material/query_stats:")
+        st.subheader("Master Google Search Console data like a pro")
+        st.markdown(
+            "Explore **Google Search Console** data, generate detailed reports, customize "
+            "searches and access unlimited information without programming skills."
+        )
+        st.link_button(
+            "Login con Google", auth_url, type="primary", icon=":material/login:", width="stretch"
+        )
+        st.caption(
+            "Read-only access to your Search Console properties. Made by "
+            "[Cristiano Caggiula](https://www.linkedin.com/in/cristiano-caggiula/)."
+        )
+
+
 def authorize_app() -> Credentials:
     creds = credentials_from_session()
     if creds:
@@ -191,1301 +194,817 @@ def authorize_app() -> Credentials:
         include_granted_scopes="false",
         state=oauth_state,
     )
-
-    gif_url = "https://github.com/rederijker/gsc-v3/blob/main/assets/back.gif?raw=true"
-    st.markdown(
-        f"""
-        <div class="header" style="padding:5%;background-image:url({gif_url});">
-            <h1 style="text-align:center;">GSC InsightHub</h1>
-            <p style="text-align:center;">made with 🎈 by
-                <a href="https://www.linkedin.com/in/cristiano-caggiula/">Cristiano Caggiula</a>
-            </p>
-            <h2 style="text-align:center;">Master Google Search Console Data like a Pro</h2>
-            <p style="text-align:center;font-size:17px;">
-                Explore <strong>Google Search Console data</strong>, generate detailed reports,
-                customize searches, and access unlimited information without programming skills.
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.link_button("🔑 Login con Google", auth_url)
+    render_login(auth_url)
     st.stop()
 
 
 # ---------------------------------------------------------------------------
-# Session state
+# Session state & helpers
 # ---------------------------------------------------------------------------
 _DEFAULTS = {
     "credentials": None,
-    "selected_site": None,
-    "df": None,
-    "available_sites": [],
-    "dimension_filters": {},
-    "filter_lists": {},
-    "selected_page": None,
-    "page_data": None,
-    "keyword_analysis": None,
-    "data_loaded": False,
-    "keyword_groups": None,
-    "click_totals": None,
-    "download_ready": False,
-    "scan_started": False,
-    "search_query": "",
-    "show_heading": True,
-    "show_keyword_metrics": True,
-    "show_meta": True,
-    "show_body_alt": True,
-    "show_not_covered": False,
-    "selected_group": None,
-    "selected_page_on_page": None,
-    "action": "Update URL",
-    "urls": "",
-    "json_file": None,
-    "api_app": "***GET INSIGHT FROM MY GSC DATA***",
-    "urls_to_inspect": "",
+    "sites": None,
+    "df": None,          # performance rows
+    "totals_df": None,   # daily property totals (match the GSC chart)
+    "meta": None,        # parameters of the loaded data
+    "memo": {},          # analysis results for the loaded data
+    "page_cache": {},    # downloaded pages for on-page analysis
+    "groups": None,      # queries grouper result
     "inspection_results": None,
+    "indexing_results": None,
 }
 for _key, _val in _DEFAULTS.items():
     if _key not in st.session_state:
         st.session_state[_key] = _val
 
-REQUIRED_COLUMNS = ["Page", "Query", "Clicks", "Impressions", "CTR", "Position"]
 
-# Dimensions whose API name differs from lowercase(label)
-API_DIMENSION_NAMES = {"BrandedClassification": "brandedClassification"}
-
-
-def clear_data():
+def clear_data() -> None:
     st.session_state.df = None
+    st.session_state.totals_df = None
+    st.session_state.meta = None
+    st.session_state.memo = {}
+    st.session_state.groups = None
+
+
+def memo(name: str, fn, *args):
+    """Compute fn(loaded_df, *args) once per data load (cleared on every fetch)."""
+    key = (name, args)
+    cache = st.session_state.memo
+    if key not in cache:
+        cache[key] = fn(st.session_state.df, *args)
+    return cache[key]
+
+
+SEARCH_TYPES = {
+    "Web": "web", "Image": "image", "Video": "video", "News": "news",
+    "Discover": "discover", "Google News": "googleNews",
+    "Web multimodal (Lens / Circle to Search)": "webMultimodal",
+}
+DATE_RANGES = {
+    "Last 7 days": 7, "Last 28 days": 28, "Last 3 months": 90, "Last 6 months": 180,
+    "Last 12 months": 365, "Last 16 months": 486, "Custom range": None,
+}
+DIMENSIONS = ["Date", "Query", "Page", "Device", "Country", "BrandedClassification"]
+FILTER_OPERATORS = ["contains", "equals", "notContains", "notEquals", "includingRegex", "excludingRegex"]
+SECTIONS = {
+    "Overview": ":material/monitoring:",
+    "Queries": ":material/search:",
+    "Pages": ":material/description:",
+    "Page optimization": ":material/rocket_launch:",
+    "Queries grouper": ":material/category:",
+}
+
+_LABEL_SUFFIXES = [("_Change_Pct", " Δ %"), ("_Change", " Δ"), ("_A", " (A)"), ("_B", " (B)")]
+_PERCENT_COLUMNS = {"Share_of_Loss", "Cumulative_Share", "Top_Page_Click_Share", "Click_Share", "Coverage"}
+
+
+def column_config(df: pd.DataFrame) -> dict:
+    """Consistent number formats for every table in the app."""
+    cfg = {}
+    for col in df.columns:
+        label = col
+        for suffix, text in _LABEL_SUFFIXES:
+            if label.endswith(suffix):
+                label = label[: -len(suffix)] + text
+                break
+        label = label.replace("_", " ")
+        base = col.split("_")[0]
+        if col == "Page":
+            cfg[col] = st.column_config.LinkColumn("Page")
+        elif col in _PERCENT_COLUMNS or col.endswith("_Change_Pct") or base == "CTR":
+            cfg[col] = st.column_config.NumberColumn(label, format="percent")
+        elif base == "Position":
+            cfg[col] = st.column_config.NumberColumn(label, format="%.1f")
+        elif base in ("Clicks", "Impressions"):
+            cfg[col] = st.column_config.NumberColumn(label, format="localized")
+        elif label != col:
+            cfg[col] = st.column_config.Column(label)
+    return cfg
+
+
+def show_table(df: pd.DataFrame, alt: str, **kwargs):
+    return st.dataframe(df, column_config=column_config(df), hide_index=True, alt=alt, **kwargs)
+
+
+def short_label(value: str) -> str:
+    """URLs as path only, to keep chart labels readable."""
+    match = re.match(r"https?://[^/]+(/.*)?$", str(value))
+    return (match.group(1) or "/") if match else str(value)
+
+
+def to_zip(df: pd.DataFrame) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("gsc_data.csv", df.to_csv(index=False))
+    return buffer.getvalue()
+
+
+def fmt_int(value: float) -> str:
+    return f"{value:,.0f}"
 
 
 # ---------------------------------------------------------------------------
-# Helpers — page scraping & keyword analysis
+# Charts
 # ---------------------------------------------------------------------------
-def clean_text(text):
-    return re.sub(r"\s+", " ", text).strip().lower()
+def trend_chart(daily: pd.DataFrame, alt: str) -> None:
+    data = daily[["Date", "Clicks", "Impressions", "CTR", "Position"]].copy()
+    data["Position"] = data["Position"].round(1)
+    series = [
+        ("Clicks", 0, "%,d"), ("Impressions", 1, "%,d"),
+        ("CTR", 2, "percent"), ("Position", 3, "%.1f"),
+    ]
+    st.echarts_chart(
+        {
+            "dataset": {"source": data},
+            "legend": {"selected": {"CTR": False, "Position": False}},
+            "tooltip": {"trigger": "axis"},
+            "grid": {"left": 16, "right": 16, "top": 40, "bottom": 30},
+            "xAxis": {"type": "category"},
+            "yAxis": [
+                {"type": "value", "show": False},
+                {"type": "value", "show": False},
+                {"type": "value", "show": False},
+                {"type": "value", "show": False, "inverse": True},
+            ],
+            "dataZoom": [{"type": "inside"}],
+            "series": [
+                {
+                    "type": "line", "name": name, "yAxisIndex": axis, "showSymbol": False,
+                    "encode": {"x": "Date", "y": name},
+                    "tooltip": {"valueFormatter": fmt},
+                }
+                for name, axis, fmt in series
+            ],
+        },
+        height=360,
+        alt=alt,
+    )
 
 
-def fetch_page_data(page_url):
-    warnings = []
-    try:
-        response = requests.get(page_url, timeout=30)
-        if response.status_code == 200:
-            soup = BeautifulSoup(response.content, "html.parser")
-            meta_title = clean_text(soup.find("title").text) if soup.find("title") else ""
-            if not meta_title:
-                warnings.append("Meta Title is missing.")
-            meta_description = soup.find("meta", attrs={"name": "description"})
-            meta_description = clean_text(meta_description["content"]) if meta_description else ""
-            if not meta_description:
-                warnings.append("Meta Description is missing.")
-            h1_headings = " ".join(
-                set(clean_text(tag.get_text(separator=" ")) for tag in soup.find_all("h1"))
-            )
-            if not h1_headings:
-                warnings.append("H1 Headings are missing.")
-            h2_headings = " ".join(
-                set(clean_text(tag.get_text(separator=" ")) for tag in soup.find_all("h2"))
-            )
-            if not h2_headings:
-                warnings.append("H2 Headings are missing.")
-            h3_headings = " ".join(
-                set(clean_text(tag.get_text(separator=" ")) for tag in soup.find_all("h3"))
-            )
-            h4_headings = " ".join(
-                set(clean_text(tag.get_text(separator=" ")) for tag in soup.find_all("h4"))
-            )
-            h5_headings = " ".join(
-                set(clean_text(tag.get_text(separator=" ")) for tag in soup.find_all("h5"))
-            )
-            h6_headings = " ".join(
-                set(clean_text(tag.get_text(separator=" ")) for tag in soup.find_all("h6"))
-            )
-            body_content = " ".join(
-                set(
-                    clean_text(p.get_text(separator=" "))
-                    for p in soup.find_all(["p", "div", "span", "li"])
-                )
-            )
-            alt_tags = " ".join(set(clean_text(img.get("alt", "")) for img in soup.find_all("img")))
-            return {
-                "meta_title": meta_title,
-                "meta_description": meta_description,
-                "h1_headings": h1_headings,
-                "h2_headings": h2_headings,
-                "h3_headings": h3_headings,
-                "h4_headings": h4_headings,
-                "h5_headings": h5_headings,
-                "h6_headings": h6_headings,
-                "body_content": body_content,
-                "alt_tags": alt_tags,
-                "warnings": warnings,
-            }
-        st.error(f"Failed to fetch the page content. Status code: {response.status_code}")
-    except requests.exceptions.RequestException as e:
-        st.error(f"Error fetching the page content: {e}")
+def movers_chart(perf: pd.DataFrame, key: str, noun: str) -> None:
+    """Top 10 losers and gainers by click change."""
+    changed = perf[perf["Clicks_Change"] != 0]
+    top = pd.concat([changed.nsmallest(10, "Clicks_Change"), changed.nlargest(10, "Clicks_Change")])
+    top = top.drop_duplicates(subset=key).sort_values("Clicks_Change")
+    if top.empty:
+        return
+    data = pd.DataFrame({
+        "Name": top[key].map(short_label) if key == "Page" else top[key],
+        "Click change": top["Clicks_Change"],
+    })
+    st.echarts_chart(
+        {
+            "dataset": {"source": data},
+            "tooltip": {"trigger": "axis", "valueFormatter": "%+,d"},
+            "grid": {"left": 8, "right": 24, "top": 10, "bottom": 10, "containLabel": True},
+            "xAxis": {"type": "value"},
+            "yAxis": {"type": "category", "axisLabel": {"width": 260, "overflow": "truncate"}},
+            "visualMap": {
+                "show": False, "dimension": 1,
+                "pieces": [{"lt": 0, "color": "#EF4444"}, {"gte": 0, "color": "#10B981"}],
+            },
+            "series": [{"type": "bar", "encode": {"y": "Name", "x": "Click change"}}],
+        },
+        height=60 + 24 * len(data),
+        alt=f"Biggest click gains and losses by {noun}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sidebar: data settings
+# ---------------------------------------------------------------------------
+def performance_settings() -> dict | None:
+    """Data settings in the sidebar; returns the request when 'Get data' is clicked."""
+    today = date.today()
+    search_type_label = st.selectbox("Search type", list(SEARCH_TYPES), key="search_type")
+    range_label = st.selectbox("Date range", list(DATE_RANGES), index=2, key="date_range")
+    days = DATE_RANGES[range_label]
+    start: date | None = None
+    end: date | None = None
+    if days is None:
+        picked = st.date_input(
+            "Custom range", value=(today - timedelta(days=89), today),
+            min_value=today - timedelta(days=486), max_value=today, key="custom_range",
+        )
+        if isinstance(picked, (tuple, list)) and len(picked) == 2:
+            start, end = picked[0], picked[1]
+    else:
+        start, end = today - timedelta(days=days - 1), today
+
+    dimensions = st.multiselect(
+        "Dimensions", DIMENSIONS, default=["Date", "Query", "Page"], key="dimensions",
+        help="Rows are always downloaded day by day, so a Date column is added when not selected "
+             "(unless you set a row limit).",
+    )
+
+    filters: dict = {}
+    filter_lists: dict = {}
+    with st.expander("Filters", icon=":material/filter_list:"):
+        for dim in [d for d in DIMENSIONS if d != "Date"]:
+            if dim == "BrandedClassification":
+                choice = st.selectbox("Branded", ["(all)", "BRANDED", "NON_BRANDED"], key="flt_branded")
+                if choice != "(all)":
+                    filters[dim] = {"operator": "equals", "filter_value": choice}
+                continue
+            if dim in ("Country", "Device"):
+                continue  # handled below as multi-value filters
+            op_col, val_col = st.columns([2, 3], vertical_alignment="bottom")
+            operator = op_col.selectbox(f"{dim} filter", FILTER_OPERATORS, key=f"flt_op_{dim}")
+            value = val_col.text_input(f"{dim} value", key=f"flt_val_{dim}",
+                                       label_visibility="hidden", placeholder="value")
+            if value.strip():
+                filters[dim] = {"operator": operator, "filter_value": value.strip()}
+        countries = st.text_input(
+            "Countries", key="flt_countries", placeholder="ITA, FRA, DEU",
+            help="Comma-separated ISO 3166-1 alpha-3 codes.",
+        )
+        devices = st.pills("Devices", ["DESKTOP", "MOBILE", "TABLET"], selection_mode="multi", key="flt_devices")
+        country_list = [c.strip().upper() for c in countries.split(",") if c.strip()]
+        if country_list:
+            filter_lists["country"] = country_list
+        if devices:
+            filter_lists["device"] = list(devices)
+        if "BrandedClassification" in filters and "Query" in filters:
+            st.warning("The branded filter can't be combined with a query filter.")
+
+    with st.expander("Options", icon=":material/tune:"):
+        fresh = st.toggle(
+            "Include fresh data", value=True, key="fresh_data",
+            help="Includes the last 2-3 days, which Google may still update (the Search Console "
+                 "UI shows them too). Turn off for period comparisons on final data only.",
+        )
+        limited = st.toggle("Set a row limit", value=False, key="limit_rows",
+                            help="One request for the whole range, top rows only. Faster, less data.")
+        row_limit = (
+            st.number_input("Row limit", min_value=1, max_value=api.API_ROW_LIMIT, value=api.API_ROW_LIMIT,
+                            key="row_limit")
+            if limited else None
+        )
+
+    valid = bool(dimensions) and start is not None and end is not None and start <= end
+    if not dimensions:
+        st.caption(":material/info: Choose at least one dimension.")
+    if st.button("Get data", type="primary", icon=":material/download:", width="stretch",
+                 disabled=not valid, key="get_data"):
+        return {
+            "start": start, "end": end, "dimensions": list(dimensions),
+            "search_type": SEARCH_TYPES[search_type_label], "search_type_label": search_type_label,
+            "filters": filters, "filter_lists": filter_lists,
+            "row_limit": int(row_limit) if row_limit else None, "fresh": fresh,
+        }
     return None
 
 
-def aggregate_queries(df):
-    return (
-        df.groupby("Query")
-        .agg({"Clicks": "sum", "Impressions": "sum", "CTR": "mean", "Position": "mean"})
-        .reset_index()
-    )
-
-
-def determine_optimal_clusters(X, max_clusters=50):
-    silhouette_scores = []
-    K = range(2, min(max_clusters + 1, X.shape[0]))
-    for k in K:
-        kmeans = KMeans(n_clusters=k, random_state=42, n_init=10)
-        kmeans.fit(X)
-        silhouette_scores.append(silhouette_score(X, kmeans.labels_))
-    if len(K) == 0:
-        return 1
-    return silhouette_scores.index(max(silhouette_scores)) + 2
-
-
-def cluster_keywords(keywords_df, max_clusters=20):
-    vectorizer = TfidfVectorizer(stop_words="english")
-    keywords_df = aggregate_queries(keywords_df)
-    X = vectorizer.fit_transform(keywords_df["Query"])
-    if X.shape[0] < 2:
-        st.warning("Not enough samples to perform clustering. At least 2 unique queries are required.")
-        return keywords_df, None
-    optimal_k = determine_optimal_clusters(X, max_clusters)
-    model = KMeans(n_clusters=optimal_k, random_state=42, n_init=10)
-    model.fit(X)
-    keywords_df["Cluster"] = model.labels_
-    return keywords_df, model
-
-
-def analyze_topic_coverage(page_data, clustered_keywords):
-    parts = [
-        clean_text(page_data[k])
-        for k in [
-            "meta_title", "meta_description", "h1_headings", "h2_headings",
-            "h3_headings", "h4_headings", "h5_headings", "h6_headings",
-            "body_content", "alt_tags",
-        ]
-    ]
-    full_content = " ".join(parts)
-    clustered_keywords = clustered_keywords.copy()
-    clustered_keywords["Covered"] = clustered_keywords["Query"].apply(
-        lambda x: clean_text(x) in full_content
-    )
-    return clustered_keywords
-
-
-def analyze_keywords(page_data, keywords_df):
-    fields = {
-        "Title": clean_text(page_data["meta_title"]),
-        "Meta Description": clean_text(page_data["meta_description"]),
-        "H1": clean_text(page_data["h1_headings"]),
-        "H2": clean_text(page_data["h2_headings"]),
-        "H3": clean_text(page_data["h3_headings"]),
-        "H4": clean_text(page_data["h4_headings"]),
-        "H5": clean_text(page_data["h5_headings"]),
-        "H6": clean_text(page_data["h6_headings"]),
-        "Body Content": clean_text(page_data["body_content"]),
-        "Alt Tags": clean_text(page_data["alt_tags"]),
-    }
-    keyword_analysis = []
-    for _, row in keywords_df.iterrows():
-        keyword_clean = clean_text(row["Query"])
-        entry = {
-            "Keyword": row["Query"],
-            "Clicks": row["Clicks"],
-            "Impressions": row["Impressions"],
-            "CTR": row["CTR"],
-            "Position": row["Position"],
-        }
-        for col, content in fields.items():
-            entry[col] = keyword_clean in content
-        keyword_analysis.append(entry)
-    return keyword_analysis
-
-
-def get_opportunity_keywords(keywords_df, keyword_analysis):
-    avg_impressions = keywords_df["Impressions"].mean()
-    opportunity_keywords = keywords_df[
-        (keywords_df["Impressions"] > avg_impressions)
-        & (keywords_df["Position"] >= 1)
-        & (keywords_df["Position"] <= 20)
-    ]
-    analysis_by_kw = {item["Keyword"]: item for item in keyword_analysis}
-    not_covered = []
-    for keyword in opportunity_keywords["Query"]:
-        analysis_row = analysis_by_kw.get(keyword)
-        if not analysis_row:
-            continue
-        if not any(
-            analysis_row[k]
-            for k in [
-                "Title", "Meta Description", "H1", "H2", "H3",
-                "H4", "H5", "H6", "Body Content", "Alt Tags",
-            ]
-        ):
-            not_covered.append(keyword)
-    return opportunity_keywords[opportunity_keywords["Query"].isin(not_covered)][
-        ["Query", "Position", "Clicks", "Impressions", "CTR"]
-    ]
-
-
-def get_cluster_names(clustered_keywords):
-    cluster_names = {}
-    for cluster in clustered_keywords["Cluster"].unique():
-        cluster_data = clustered_keywords[clustered_keywords["Cluster"] == cluster]
-        top_keyword = cluster_data.loc[cluster_data["Impressions"].idxmax()]["Query"]
-        cluster_names[cluster] = top_keyword
-    return cluster_names
-
-
-def remove_duplicates_and_sum_clicks(df, keyword_column, clicks_column):
-    return df.groupby(keyword_column, as_index=False).agg({clicks_column: "sum"})
-
-
-def group_keywords(df, stop_words, min_group_size, ngram_size, keyword_column):
-    all_words = list(itertools.chain(*df[keyword_column].str.lower().str.split()))
-    word_freq = Counter(all_words)
-    common_terms = {
-        word for word, freq in word_freq.items()
-        if freq > 1 and word not in stop_words and len(word) > 2
-    }
-    grouped_dfs = []
-    for keyword in df[keyword_column]:
-        words = re.findall(r"\b\w+\b", keyword.lower())
-        if len(words) >= ngram_size:
-            ngrams = [tuple(words[i : i + ngram_size]) for i in range(len(words) - ngram_size + 1)]
-            groups = set()
-            for ngram in ngrams:
-                if all(term in common_terms or term.isdigit() for term in ngram):
-                    groups.add(" ".join(ngram))
-            if groups:
-                grouped_dfs.extend(
-                    [pd.DataFrame({"Group": [group], "Keywords": [keyword]}) for group in groups]
-                )
-    if not grouped_dfs:
-        return pd.DataFrame(columns=["Group", "Keywords"])
-    grouped_keywords_df = pd.concat(grouped_dfs, ignore_index=True)
-    return grouped_keywords_df.groupby("Group").filter(lambda x: len(x) >= min_group_size)
-
-
-def calculate_click_totals(df, grouped_df, keyword_column, clicks_column):
-    click_totals = {}
-    for group in grouped_df["Group"].unique():
-        keywords_in_group = grouped_df[grouped_df["Group"] == group]["Keywords"].tolist()
-        click_totals[group] = df[df[keyword_column].isin(keywords_in_group)][clicks_column].sum()
-    return click_totals
-
-
-def fetch_data_chunk(
-    webmasters_service, site_url, start_date, end_date,
-    dimensions, filters, selected_type, start_row, row_limit=None, filter_lists=None,
-):
-    request_body = {
-        "startDate": start_date.strftime("%Y-%m-%d"),
-        "endDate": end_date.strftime("%Y-%m-%d"),
-        "dimensions": [API_DIMENSION_NAMES.get(d, d) for d in dimensions],
-        "startRow": start_row,
-        "type": selected_type,
-        "rowLimit": min(row_limit, 25000) if row_limit else 25000,
-    }
-    for dimension, filter_info in filters.items():
-        filter_value = filter_info["filter_value"]
-        if filter_value:
-            if "dimensionFilterGroups" not in request_body:
-                request_body["dimensionFilterGroups"] = []
-            request_body["dimensionFilterGroups"].append({
-                "filters": [{
-                    "dimension": API_DIMENSION_NAMES.get(dimension, dimension.lower()),
-                    "expression": filter_value,
-                    "operator": filter_info["operator"],
-                }]
-            })
-    active_lists = [
-        {"dimension": dim, "expressions": values}
-        for dim, values in (filter_lists or {}).items() if values
-    ]
-    if active_lists:
-        request_body.setdefault("dimensionFilterGroups", []).append({
-            "groupType": "and",
-            "filterLists": active_lists,
-        })
-    response_data = webmasters_service.searchanalytics().query(
-        siteUrl=site_url, body=request_body
-    ).execute()
-    return response_data.get("rows", [])
-
-
-def inspect_url(url_to_inspect, webmasters_service, selected_site, retries=3):
-    request_body = {"inspectionUrl": url_to_inspect, "siteUrl": selected_site}
-    error_fields = {
-        "index_status_verdict": "ERROR",
-        "index_status_coverage_state": "ERROR",
-        "index_status_robots_txt_state": "ERROR",
-        "index_status_indexing_state": "ERROR",
-        "index_status_last_crawl_time": "ERROR",
-        "index_status_page_fetch_state": "ERROR",
-        "index_status_google_canonical": "ERROR",
-        "index_status_user_canonical": "ERROR",
-        "index_status_sitemap": "ERROR",
-        "index_status_referring_urls": "ERROR",
-        "index_status_crawled_as": "ERROR",
-    }
-    for attempt in range(retries):
-        try:
-            response = webmasters_service.urlInspection().index().inspect(body=request_body).execute()
-            inspection_result = response.get("inspectionResult", {})
-            index_status_result = inspection_result.get("indexStatusResult", {})
-            return {
-                "url": url_to_inspect,
-                "index_status_verdict": index_status_result.get("verdict", "N/A"),
-                "index_status_coverage_state": index_status_result.get("coverageState", "N/A"),
-                "index_status_robots_txt_state": index_status_result.get("robotsTxtState", "N/A"),
-                "index_status_indexing_state": index_status_result.get("indexingState", "N/A"),
-                "index_status_last_crawl_time": index_status_result.get("lastCrawlTime", "N/A"),
-                "index_status_page_fetch_state": index_status_result.get("pageFetchState", "N/A"),
-                "index_status_google_canonical": index_status_result.get("googleCanonical", "N/A"),
-                "index_status_user_canonical": index_status_result.get("userCanonical", "N/A"),
-                "index_status_sitemap": ", ".join(index_status_result.get("sitemap", [])),
-                "index_status_referring_urls": ", ".join(index_status_result.get("referringUrls", [])),
-                "index_status_crawled_as": index_status_result.get("crawledAs", "N/A"),
-                "response": response,
-            }
-        except HttpError as err:
-            if attempt < retries - 1:
-                time.sleep(2 ** attempt)
-            else:
-                return {"url": url_to_inspect, **error_fields, "response": str(err)}
-
-
-def convert_df_to_zip(df, file_name="data.csv"):
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(file_name, df.to_csv(index=False).encode("utf-8"))
-    buffer.seek(0)
-    return buffer
-
-
-def rows_to_dataframe(rows, dimensions):
-    data_list = []
-    for row in rows:
-        data_entry = {dim: row["keys"][dimensions.index(dim)] for dim in dimensions}
-        data_entry.update({
-            "Clicks": row["clicks"],
-            "Impressions": row["impressions"],
-            "CTR": row["ctr"],
-            "Position": row["position"],
-        })
-        data_list.append(data_entry)
-    return pd.DataFrame(data_list)
-
-
-# ---------------------------------------------------------------------------
-# Performance reports (pages & queries)
-# ---------------------------------------------------------------------------
-def _half_period_metrics(df, group_col):
-    if "Date" not in df.columns or group_col not in df.columns:
-        st.warning(f"Add 'Date' and '{group_col}' to dimensions for this report.")
-        return None
-
-    df = df.copy()
-    df["Date"] = pd.to_datetime(df["Date"])
-    start_date = df["Date"].min().date()
-    end_date = df["Date"].max().date()
-    midpoint = start_date + (end_date - start_date) / 2
-
-    first_half = df[df["Date"].dt.date <= midpoint]
-    second_half = df[df["Date"].dt.date > midpoint]
-
-    agg = {"Impressions": "sum", "Clicks": "sum", "CTR": "mean", "Position": "mean"}
-
-    first = first_half.groupby(group_col).agg(agg).reset_index().rename(columns={
-        "Impressions": "Impressions_First_Half",
-        "Clicks": "Clicks_First_Half",
-        "CTR": "CTR_First_Half",
-        "Position": "Position_First_Half",
-    })
-    second = second_half.groupby(group_col).agg(agg).reset_index().rename(columns={
-        "Impressions": "Impressions_Second_Half",
-        "Clicks": "Clicks_Second_Half",
-        "CTR": "CTR_Second_Half",
-        "Position": "Position_Second_Half",
-    })
-
-    perf = pd.merge(first, second, on=group_col, how="outer").fillna(0)
-    for metric in ["Impressions", "Clicks", "CTR", "Position"]:
-        perf[f"{metric}_Change"] = perf[f"{metric}_Second_Half"] - perf[f"{metric}_First_Half"]
-
-    return {
-        "df": perf,
-        "start_date": start_date,
-        "end_date": end_date,
-        "midpoint": midpoint,
-        "first_half": first,
-        "group_col": group_col,
-    }
-
-
-def _render_traffic_change_report(ctx, title, entity_label, section_number):
-    if ctx is None:
+def run_fetch(service, site: str, req: dict) -> None:
+    clear_data()
+    progress = st.progress(0.0, text="Downloading data…")
+    try:
+        df = api.fetch_rows(
+            service, site, req["start"], req["end"], req["dimensions"], req["search_type"],
+            req["filters"], req["filter_lists"], row_limit=req["row_limit"], fresh_data=req["fresh"],
+            on_progress=lambda frac, text: progress.progress(frac, text=f"Downloading… {text}"),
+        )
+        totals = api.fetch_property_totals(
+            service, site, req["start"], req["end"], req["search_type"],
+            req["filters"], req["filter_lists"], fresh_data=req["fresh"],
+        )
+    except HttpError as err:
+        progress.empty()
+        st.error(api.http_error_message(err), icon=":material/error:")
         return
+    progress.empty()
+    if df.empty:
+        st.warning("Search Console returned no data for these settings.", icon=":material/warning:")
+        return
+    st.session_state.df = df
+    st.session_state.totals_df = totals
+    st.session_state.meta = {**req, "site": site, "rows": len(df), "columns": list(df.columns)}
 
-    perf = ctx["df"]
-    group_col = ctx["group_col"]
-    first_half = ctx["first_half"]
-    start_date = ctx["start_date"]
-    end_date = ctx["end_date"]
-    midpoint = ctx["midpoint"]
 
-    gained = perf[perf["Clicks_Change"] > 0]
-    lost = perf[perf["Clicks_Change"] < 0]
-    stable = perf[perf["Clicks_Change"] == 0]
+# ---------------------------------------------------------------------------
+# Reports
+# ---------------------------------------------------------------------------
+def kpi_row(values: dict, spark: pd.DataFrame | None = None, deltas: dict | None = None,
+            helps: dict | None = None) -> None:
+    """Clicks, impressions, CTR and position cards."""
+    specs: list[tuple[str, str, Literal["normal", "inverse"]]] = [
+             ("Clicks", "%,d", "normal"), ("Impressions", "%,d", "normal"),
+             ("CTR", "percent", "normal"), ("Position", "%.1f", "inverse")]
+    with st.grid(4, gap="small", min_column_width=180):
+        for name, fmt, color in specs:
+            label = "Average position" if name == "Position" else name
+            value, delta = values.get(name), (deltas or {}).get(name)
+            value = None if isinstance(value, float) and math.isnan(value) else value
+            delta = None if isinstance(delta, float) and math.isnan(delta) else delta
+            st.metric(
+                label, value, delta=delta, delta_color=color, format=fmt,
+                border=True, height="stretch", help=(helps or {}).get(name),
+                chart_data=None if spark is None else spark[name].fillna(0).tolist(),
+                delta_description=(deltas or {}).get("_description"),
+            )
 
-    total_clicks_first = first_half["Clicks_First_Half"].sum()
-    total_impressions_first = first_half["Impressions_First_Half"].sum()
-    avg_ctr_first = first_half["CTR_First_Half"].mean()
-    avg_position_first = first_half["Position_First_Half"].mean()
 
-    overall_impressions = perf["Impressions_Change"].sum()
-    overall_clicks = perf["Clicks_Change"].sum()
-    overall_ctr = perf["CTR_Change"].mean()
-    overall_position = perf["Position_Change"].mean()
+def render_overview(df: pd.DataFrame, totals: pd.DataFrame | None) -> None:
+    dims = [c for c in df.columns if c not in ga.METRICS and c != "Date"]
+    pos_lo, pos_hi = math.floor(df["Position"].min()), math.ceil(df["Position"].max())
+    pos_hi = max(pos_hi, pos_lo + 1)
 
-    clicks_pct = (overall_clicks / total_clicks_first * 100) if total_clicks_first else 0
-    impressions_pct = (overall_impressions / total_impressions_first * 100) if total_impressions_first else 0
-    position_pct = (overall_position / avg_position_first * 100) if avg_position_first else 0
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.subheader("Performance overview", anchor=False)
+        with st.popover("Filter rows", icon=":material/tune:"):
+            dimension = st.selectbox("Dimension", dims, key="ov_dim") if dims else None
+            pattern = st.text_input("Matches (regex, case-insensitive)", key="ov_pattern",
+                                    placeholder="e.g. ^brand|/blog/") if dims else ""
+            exclude = st.toggle("Exclude matches", key="ov_exclude") if dims else False
+            position_range = st.slider("Position", pos_lo, pos_hi, (pos_lo, pos_hi), key="ov_pos")
+            ctr_range = st.slider("CTR (%)", 0, 100, (0, 100), key="ov_ctr")
 
-    display_cols = [
-        group_col,
-        "Clicks_First_Half", "Clicks_Second_Half", "Clicks_Change",
-        "Impressions_First_Half", "Impressions_Second_Half", "Impressions_Change",
-        "CTR_First_Half", "CTR_Second_Half", "CTR_Change",
-        "Position_First_Half", "Position_Second_Half", "Position_Change",
-    ]
-    fmt = {
-        "Clicks_First_Half": "{:.0f}", "Clicks_Second_Half": "{:.0f}", "Clicks_Change": "{:.0f}",
-        "Impressions_First_Half": "{:.0f}", "Impressions_Second_Half": "{:.0f}", "Impressions_Change": "{:.0f}",
-        "CTR_First_Half": "{:.2%}", "CTR_Second_Half": "{:.2%}", "CTR_Change": "{:.2%}",
-        "Position_First_Half": "{:.2f}", "Position_Second_Half": "{:.2f}", "Position_Change": "{:.2f}",
-    }
+    active = bool(pattern) or position_range != (pos_lo, pos_hi) or ctr_range != (0, 100)
+    try:
+        rows = ga.filter_rows(
+            df, dimension=dimension, pattern=pattern or None, exclude=exclude,
+            position_range=position_range if position_range != (pos_lo, pos_hi) else None,
+            ctr_range=(ctr_range[0] / 100, ctr_range[1] / 100) if ctr_range != (0, 100) else None,
+        )
+    except re.error as exc:
+        st.error(f"Invalid regex: {exc}", icon=":material/error:")
+        rows = df
+
+    use_totals = totals is not None and not totals.empty and not active
+    if use_totals:
+        values = ga.summarize(totals)
+        daily = totals.sort_values("Date").reset_index(drop=True)
+    else:
+        values = ga.summarize(rows)
+        daily = ga.daily_series(rows) if "Date" in rows.columns and not rows.empty else None
+
+    source = ("Property totals, same as the Search Console chart (anonymized queries included)."
+              if use_totals else "Sum of the table rows.")
+    kpi_row(values, spark=daily, helps={k: source for k in ga.METRICS})
+
+    if use_totals:
+        row_clicks = float(df["Clicks"].sum())
+        hidden = max(values["Clicks"] - row_clicks, 0)
+        share = hidden / values["Clicks"] if values["Clicks"] else 0
+        st.caption(
+            f"Clicks in table rows: **{fmt_int(row_clicks)}** · not attributed to any row "
+            f"(anonymized queries, API row limits): **{fmt_int(hidden)} ({share:.1%})**"
+        )
+    elif active:
+        st.caption(f":material/filter_alt: Filters active: {len(rows):,} of {len(df):,} rows. "
+                   "Totals are the sum of the filtered rows.")
 
     with st.container(border=True):
-        st.subheader(f"{section_number}. {title}")
-        st.divider()
-        col1, col2, col3, col4, col5 = st.columns([3, 1, 1, 1, 1])
-        with col1:
-            st.markdown(
-                f"""
-                This report divides the time period into two halves and compares them.
-                - **First half**: {start_date} to {midpoint}
-                - **Second half**: {midpoint + pd.Timedelta(days=1)} to {end_date}
-                """
-            )
-        with col2:
-            st.metric("Total Clicks Change", f"{overall_clicks:.0f}", f"{clicks_pct:.2f}%")
-        with col3:
-            st.metric("Total Impressions Change", f"{overall_impressions:.0f}", f"{impressions_pct:.2f}%")
-        with col4:
-            st.metric("Average CTR Change", f"{overall_ctr * 100:.2f}%", f"{overall_ctr * 100:.2f}%")
-        with col5:
-            delta_color = "inverse" if overall_position < 0 else "normal"
-            st.metric("Average Position Change", f"{overall_position:.2f}", f"{position_pct:.2f}%", delta_color=delta_color)
+        if daily is not None and not daily.empty:
+            trend_chart(daily, alt="Daily clicks, impressions, CTR and average position")
+        else:
+            st.caption("Add the Date dimension to see the trend chart.")
 
-        fig = px.bar(
-            {"Traffic Change": ["Gained Traffic", "Lost Traffic", "No Changes"],
-             "Count": [len(gained), len(lost), len(stable)]},
-            x="Traffic Change", y="Count",
-            color="Traffic Change",
-            color_discrete_map={"Gained Traffic": "#32CD32", "Lost Traffic": "coral", "No Changes": "grey"},
-            title="Traffic Change Overview",
-        )
-        fig.update_layout(showlegend=False, paper_bgcolor="rgb(10,14,18)", plot_bgcolor="rgb(10,14,18)")
-        col1, col2 = st.columns(2)
-        with col1:
-            st.plotly_chart(fig, use_container_width=True)
-        with col2:
-            st.markdown("<br>", unsafe_allow_html=True)
-            for label, value, positive_good in [
-                ("impressions", overall_impressions, True),
-                ("clicks", overall_clicks, True),
-                ("CTR", overall_ctr, True),
-            ]:
-                fn = st.success if (value > 0) == positive_good else st.warning
-                trend = "increasing" if value > 0 else "decreasing"
-                fn(f"The overall trend of {label} is {trend}.")
-            if overall_position < 0:
-                st.success("The overall trend of average position is improving (lowering).")
-            else:
-                st.warning("The overall trend of average position is worsening (rising).")
-
-        with st.expander(f"{entity_label.upper()} THAT GAINED TRAFFIC ⬆️"):
-            st.dataframe(gained[display_cols].reset_index(drop=True).style.format(fmt))
-        with st.expander(f"{entity_label.upper()} THAT LOST TRAFFIC ⬇️"):
-            st.dataframe(lost[display_cols].reset_index(drop=True).style.format(fmt))
-            threshold = st.slider(
-                "Set the percentage of total loss",
-                min_value=1, max_value=100, value=10, step=5,
-                format="%d%%",
-                key=f"threshold_{group_col}",
-            ) / 100.0
-            if overall_clicks != 0:
-                significant = lost[abs(lost["Clicks_Change"]) > abs(overall_clicks) * threshold]
-                if not significant.empty:
-                    st.dataframe(significant[display_cols].reset_index(drop=True).style.format(fmt))
-        with st.expander(f"{entity_label.upper()} WITH NO CHANGES TRAFFIC ➡️"):
-            st.dataframe(stable[display_cols].reset_index(drop=True).style.format(fmt))
+    show_table(rows, alt="Search Console performance rows", height=420)
 
 
-def analyze_page_performance(df):
-    ctx = _half_period_metrics(df, "Page")
-    _render_traffic_change_report(ctx, "Pages Traffic Changes Report", "Pages", "2")
-
-
-def analyze_query_performance(df):
-    ctx = _half_period_metrics(df, "Query")
-    _render_traffic_change_report(ctx, "Queries Traffic Changes Report", "Queries", "4")
-
-
-def analyze_query_position_changes(df):
-    if "Date" not in df.columns or "Query" not in df.columns:
-        st.warning("Add 'Date' and 'Query' to dimensions to show Query Position Changes Report")
+def render_period_changes(df: pd.DataFrame, key: str, noun: str) -> None:
+    """Half-vs-half comparison with loss analysis (shared by queries and pages)."""
+    result = memo(f"compare_{key}", ga.compare_periods, key)
+    if result is None:
+        st.info(f"Needs the Date and {key} dimensions and at least 2 days of data.",
+                icon=":material/info:")
         return
+    perf, summary = result
+    p = summary["periods"]
+    skipped = f" {p.skipped_day} is left out so both periods have the same length." if p.skipped_day else ""
+    st.caption(
+        f"**Period A** {p.first_start} → {p.first_end} vs **period B** {p.second_start} → "
+        f"{p.second_end} ({p.days} days each).{skipped} Totals are the sum of the table rows."
+    )
+    a, b = summary["A"], summary["B"]
+    deltas = {m: b[m] - a[m] for m in ga.METRICS}
+    deltas["_description"] = "vs period A"
+    kpi_row(b, deltas=deltas)
 
-    df_pos = df.copy()
-    df_pos["Date"] = pd.to_datetime(df_pos["Date"])
-    start_date = df_pos["Date"].min().date()
-    end_date = df_pos["Date"].max().date()
-    midpoint = start_date + (end_date - start_date) / 2
-
-    first_half = df_pos[df_pos["Date"].dt.date <= midpoint]
-    second_half = df_pos[df_pos["Date"].dt.date > midpoint]
-
-    first = first_half.groupby("Query").agg({
-        "Position": "mean", "Clicks": "sum", "Impressions": "sum"
-    }).reset_index().rename(columns={
-        "Position": "Position_First_Half",
-        "Clicks": "Clicks_First_Half",
-        "Impressions": "Impressions_First_Half",
-    })
-    second = second_half.groupby("Query").agg({
-        "Position": "mean", "Clicks": "sum", "Impressions": "sum"
-    }).reset_index().rename(columns={
-        "Position": "Position_Second_Half",
-        "Clicks": "Clicks_Second_Half",
-        "Impressions": "Impressions_Second_Half",
-    })
-
-    perf = pd.merge(first, second, on="Query", how="outer")
-    perf["Position_Change"] = perf["Position_Second_Half"] - perf["Position_First_Half"]
-
-    improved = perf[perf["Position_Change"] < 0]
-    worsened = perf[perf["Position_Change"] > 0]
-    stable = perf[perf["Position_Change"] == 0]
-    out_of_serp = perf[(perf["Impressions_First_Half"] > 0) & (perf["Impressions_Second_Half"].isna())]
-
-    overall_position = perf["Position_Change"].mean()
-    avg_position_first = first["Position_First_Half"].mean()
-    position_pct = (overall_position / avg_position_first * 100) if avg_position_first else 0
-
-    include_missing = st.checkbox("Include queries with missing data in one of the periods", value=True)
-    if not include_missing:
-        perf = perf.dropna(subset=["Position_First_Half", "Position_Second_Half"])
-
-    pos_cols = [
-        "Query", "Position_First_Half", "Position_Second_Half", "Position_Change",
-        "Clicks_First_Half", "Clicks_Second_Half", "Impressions_First_Half", "Impressions_Second_Half",
-    ]
-    pos_fmt = {
-        "Position_First_Half": "{:.2f}", "Position_Second_Half": "{:.2f}", "Position_Change": "{:.2f}",
-        "Clicks_First_Half": "{:.0f}", "Clicks_Second_Half": "{:.0f}",
-        "Impressions_First_Half": "{:.0f}", "Impressions_Second_Half": "{:.0f}",
-    }
+    counts = summary["counts"]
+    st.markdown(
+        f":green-badge[:material/trending_up: {counts['Gained']:,} gained "
+        f"+{fmt_int(summary['gained_clicks'])} clicks] "
+        f":red-badge[:material/trending_down: {counts['Lost']:,} lost "
+        f"−{fmt_int(summary['lost_clicks'])} clicks] "
+        f":gray-badge[{counts['No change']:,} unchanged]"
+    )
 
     with st.container(border=True):
-        st.subheader("5. Query Position Changes Report")
-        st.divider()
-        col1, col2 = st.columns([3, 1])
-        with col1:
-            st.markdown(
-                f"""
-                - **First half**: {start_date} to {midpoint}
-                - **Second half**: {midpoint + pd.Timedelta(days=1)} to {end_date}
-                """
-            )
-        with col2:
-            delta_color = "inverse" if overall_position < 0 else "normal"
-            st.metric("Average Position Change", f"{overall_position:.2f}", f"{position_pct:.2f}%", delta_color=delta_color)
-
-        fig = px.bar(
-            {"Position Change": ["Improved Position", "Worsened Position", "No Changes"],
-             "Count": [len(improved), len(worsened), len(stable)]},
-            x="Position Change", y="Count", color="Position Change",
-            color_discrete_map={"Improved Position": "#32CD32", "Worsened Position": "coral", "No Changes": "grey"},
+        st.markdown(f"**What explains the lost clicks**")
+        share = st.slider(
+            "Share of lost clicks to explain", 10, 100, 80, step=5, format="%d%%",
+            key=f"loss_share_{key}",
+            help=f"Smallest set of {noun} that together account for this share of all clicks lost "
+                 "between period A and B, largest losses first.",
         )
-        fig.update_layout(showlegend=False, paper_bgcolor="rgb(10,14,18)", plot_bgcolor="rgb(10,14,18)")
-        st.plotly_chart(fig, use_container_width=True)
+        lost, selected = ga.loss_contributors(perf, share / 100)
+        if lost.empty:
+            st.success(f"No {noun} lost clicks between the two periods.", icon=":material/check_circle:")
+        else:
+            explained = selected["Share_of_Loss"].sum()
+            st.markdown(
+                f"**{len(selected):,}** of {len(lost):,} {noun} that lost clicks explain "
+                f"**{explained:.0%}** of the {fmt_int(summary['lost_clicks'])} clicks lost."
+            )
+            cols = [key, "Clicks_A", "Clicks_B", "Clicks_Change", "Share_of_Loss", "Cumulative_Share",
+                    "Impressions_Change", "Position_A", "Position_B", "Position_Change"]
+            show_table(selected[cols], alt=f"{noun.capitalize()} that explain most of the lost clicks")
 
-        with st.expander("QUERIES THAT IMPROVED POSITION ⬆️"):
-            st.dataframe(improved[pos_cols].reset_index(drop=True).style.format(pos_fmt))
-        with st.expander("QUERIES THAT WORSENED POSITION ⬇️"):
-            st.dataframe(worsened[pos_cols].reset_index(drop=True).style.format(pos_fmt))
-        with st.expander("QUERIES WITH NO POSITION CHANGES ➡️"):
-            st.dataframe(stable[pos_cols].reset_index(drop=True).style.format(pos_fmt))
-        with st.expander("QUERIES THAT DROPPED OUT OF SERP ❌"):
-            st.dataframe(out_of_serp[["Query", "Position_First_Half", "Clicks_First_Half", "Impressions_First_Half"]].reset_index(drop=True).style.format({
-                "Position_First_Half": "{:.2f}", "Clicks_First_Half": "{:.0f}", "Impressions_First_Half": "{:.0f}",
-            }))
+    with st.container(border=True):
+        st.markdown("**Biggest movers**")
+        movers_chart(perf, key, noun)
+
+    cols = [key, "Clicks_A", "Clicks_B", "Clicks_Change", "Clicks_Change_Pct",
+            "Impressions_A", "Impressions_B", "Impressions_Change",
+            "CTR_A", "CTR_B", "Position_A", "Position_B", "Position_Change"]
+    lost_tab, gained_tab, same_tab = st.tabs([
+        f":material/trending_down: Lost ({counts['Lost']:,})",
+        f":material/trending_up: Gained ({counts['Gained']:,})",
+        f":material/trending_flat: No change ({counts['No change']:,})",
+    ])
+    with lost_tab:
+        show_table(perf[perf["Status"] == "Lost"][cols], alt=f"{noun.capitalize()} that lost clicks")
+    with gained_tab:
+        show_table(perf[perf["Status"] == "Gained"].sort_values("Clicks_Change", ascending=False)[cols],
+                   alt=f"{noun.capitalize()} that gained clicks")
+    with same_tab:
+        show_table(perf[perf["Status"] == "No change"].sort_values("Impressions_B", ascending=False)[cols],
+                   alt=f"{noun.capitalize()} with unchanged clicks")
 
 
-# ---------------------------------------------------------------------------
-# Styles
-# ---------------------------------------------------------------------------
-st.markdown("""
-<style>
-hr { margin: 0em 0px; }
-.st-emotion-cache-qcpnpn {
-    border: 2px solid rgb(3 169 244 / 50%);
-    border-radius: 0.5rem;
-    padding: calc(-1px + 0.9rem);
-    background: rgb(0 0 0 / 24%);
-    box-shadow: 0 15px 25px rgba(0, 0, 0, .6);
+def render_position_changes(df: pd.DataFrame, key: str, noun: str) -> None:
+    result = memo(f"compare_{key}", ga.compare_periods, key)
+    if result is None:
+        st.info(f"Needs the Date and {key} dimensions and at least 2 days of data.",
+                icon=":material/info:")
+        return
+    perf, summary = result
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        tolerance = st.number_input("Ignore moves smaller than", 0.0, 10.0, 0.1, step=0.1,
+                                    format="%.1f", key=f"pos_tol_{key}", width=220)
+        min_imp = st.number_input("Min. impressions in both periods", 0, 100000, 10, step=10,
+                                  key=f"pos_min_imp_{key}", width=240)
+    res = ga.position_changes(perf, tolerance=tolerance, min_impressions=min_imp)
+    with st.grid(4, gap="small", min_column_width=160):
+        st.metric("Average position change", res["avg_change"], format="%+.2f", border=True,
+                  height="stretch", help="Weighted by period B impressions. Negative is better.")
+        st.metric("Improved", len(res["improved"]), border=True, height="stretch")
+        st.metric("Worsened", len(res["worsened"]), border=True, height="stretch")
+        st.metric("New / dropped", f"{len(res['new']):,} / {len(res['dropped']):,}", border=True,
+                  height="stretch", help=f"{noun.capitalize()} with impressions only in period B / only in period A.")
+
+    cols = [key, "Position_A", "Position_B", "Position_Change", "Clicks_A", "Clicks_B",
+            "Impressions_A", "Impressions_B"]
+    tabs = st.tabs([
+        f":material/arrow_upward: Improved ({len(res['improved']):,})",
+        f":material/arrow_downward: Worsened ({len(res['worsened']):,})",
+        f":material/drag_handle: Stable ({len(res['stable']):,})",
+        f":material/fiber_new: New ({len(res['new']):,})",
+        f":material/block: Dropped out ({len(res['dropped']):,})",
+    ])
+    for tab, name in zip(tabs, ["improved", "worsened", "stable", "new", "dropped"]):
+        with tab:
+            show_table(res[name][cols], alt=f"{noun.capitalize()} with {name} position")
+
+
+def render_queries(df: pd.DataFrame) -> None:
+    if "Query" not in df.columns:
+        st.info("Add the Query dimension and get the data again to see query reports.", icon=":material/info:")
+        return
+    perf_tab, changes_tab, pos_tab, cannib_tab = st.tabs([
+        ":material/bubble_chart: Performance", ":material/swap_vert: Traffic changes",
+        ":material/leaderboard: Position changes", ":material/call_split: Cannibalization",
+    ])
+    with perf_tab:
+        queries = memo("agg_Query", ga.aggregate, "Query").sort_values("Clicks", ascending=False)
+        s = ga.summarize(df)
+        with st.grid(3, gap="small", min_column_width=160):
+            st.metric("Queries", len(queries), format="%,d", border=True)
+            st.metric("CTR", s["CTR"], format="percent", border=True)
+            st.metric("Average position", s["Position"], format="%.1f", border=True)
+        top = queries.nlargest(500, ["Clicks", "Impressions"])
+        data = pd.DataFrame({
+            "CTR %": (top["CTR"] * 100).round(2), "Position": top["Position"].round(1),
+            "Clicks": top["Clicks"], "Impressions": top["Impressions"], "Query": top["Query"],
+        })
+        with st.container(border=True):
+            st.markdown("**CTR vs position** · top 500 queries by clicks, bubble size = clicks")
+            st.echarts_chart(
+                {
+                    "dataset": {"source": data},
+                    "tooltip": {"trigger": "item"},
+                    "grid": {"left": 16, "right": 24, "top": 30, "bottom": 30, "containLabel": True},
+                    "xAxis": {"type": "value", "name": "CTR %", "nameLocation": "middle", "nameGap": 28},
+                    "yAxis": {"type": "value", "name": "Position", "inverse": True, "min": 1},
+                    "visualMap": {"show": False, "dimension": 2, "min": 0,
+                                  "max": float(max(data["Clicks"].max(), 1)),
+                                  "inRange": {"symbolSize": [6, 42]}},
+                    "series": [{
+                        "type": "scatter", "itemStyle": {"opacity": 0.7},
+                        "encode": {"x": "CTR %", "y": "Position",
+                                   "tooltip": ["Query", "Clicks", "Impressions", "CTR %", "Position"]},
+                    }],
+                },
+                height=460,
+                alt="CTR versus average position for the top queries, bubble size is clicks",
+            )
+        show_table(queries, alt="All queries with clicks, impressions, CTR and position", height=420)
+    with changes_tab:
+        render_period_changes(df, "Query", "queries")
+    with pos_tab:
+        render_position_changes(df, "Query", "queries")
+    with cannib_tab:
+        if "Page" not in df.columns:
+            st.info("Add the Page dimension to find queries that rank with more than one URL.",
+                    icon=":material/info:")
+            return
+        min_imp = st.number_input(
+            "Count a URL only with at least this many impressions", 0, 100000, 10, step=10,
+            key="cannib_min_imp", help="Filters out URLs that appeared once or twice for the query.",
+        )
+        summary, detail = memo("cannibalization", ga.cannibalization, int(min_imp))
+        st.metric("Queries ranking with more than one URL", len(summary), format="%,d", border=True,
+                  width="content")
+        st.caption("Select a query to see its URLs.")
+        event = show_table(summary, alt="Queries with more than one ranking URL", height=360,
+                           on_select="rerun", selection_mode="single-row", key="cannib_table")
+        if event.selection.rows:
+            query_selected = summary.iloc[event.selection.rows[0]]["Query"]
+            st.markdown(f"**URLs ranking for** `{query_selected}`")
+            show_table(detail[detail["Query"] == query_selected].drop(columns="Query"),
+                       alt="URLs ranking for the selected query")
+
+
+def render_pages(df: pd.DataFrame) -> None:
+    if "Page" not in df.columns:
+        st.info("Add the Page dimension and get the data again to see page reports.", icon=":material/info:")
+        return
+    all_tab, best_tab, changes_tab = st.tabs([
+        ":material/list: All pages", ":material/star: Best pages", ":material/swap_vert: Traffic changes",
+    ])
+    pages, best = memo("best_pages", ga.best_pages)
+    with all_tab:
+        st.metric("Pages", len(pages), format="%,d", border=True, width="content")
+        show_table(pages, alt="All pages with clicks, impressions, CTR and position", height=480)
+    with best_tab:
+        st.caption("Pages with CTR above the site average, more clicks and impressions than the "
+                   "average page, and an average position in the top 10.")
+        show_table(best, alt="Best performing pages")
+    with changes_tab:
+        render_period_changes(df, "Page", "pages")
+
+
+def render_page_optimization(df: pd.DataFrame) -> None:
+    if "Page" not in df.columns or "Query" not in df.columns:
+        st.info("Needs the Page and Query dimensions.", icon=":material/info:")
+        return
+    pages = memo("best_pages", ga.best_pages)[0]
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        page = st.selectbox("Page (sorted by clicks)", pages["Page"], key="opt_page")
+        analyze = st.button("Analyze page", icon=":material/rocket_launch:", type="primary", key="opt_analyze")
+    cache = st.session_state.page_cache
+    if analyze:
+        with st.spinner("Downloading the page…"):
+            html, error = api.fetch_page_html(page)
+        if error or html is None:
+            st.error(error or "Empty response.", icon=":material/error:")
+            return
+        cache[page] = {"data": ga.parse_page_html(html), "topics": None}
+    entry = cache.get(page)
+    if entry is None:
+        st.caption("Click **Analyze page** to check which of its queries appear in the title, "
+                   "headings and body.")
+        return
+
+    page_data = entry["data"]
+    for warning in page_data["warnings"]:
+        st.warning(warning, icon=":material/warning:")
+    queries = ga.aggregate(df[df["Page"] == page], "Query")
+    presence = ga.keyword_presence(page_data, queries)
+    opportunities = ga.opportunity_queries(presence)
+
+    with st.grid(3, gap="small", min_column_width=160):
+        st.metric("Queries", len(presence), format="%,d", border=True)
+        st.metric("Used on the page", presence["Covered"].mean() if len(presence) else 0,
+                  format="percent", border=True, help="Share of queries found verbatim in any field.")
+        st.metric("Opportunities", len(opportunities), format="%,d", border=True,
+                  help="Above-average impressions, position 1-20, not used anywhere on the page.")
+
+    view = st.segmented_control(
+        "View", ["Opportunities", "Coverage by field", "Topics"], default="Opportunities",
+        required=True, key="opt_view", label_visibility="collapsed",
+    )
+    if view == "Opportunities":
+        if opportunities.empty:
+            st.success("No uncovered high-impression queries for this page.", icon=":material/check_circle:")
+        else:
+            show_table(opportunities, alt="Queries to prioritize in the page content")
+    elif view == "Coverage by field":
+        cfg = column_config(presence)
+        cfg.update({f: st.column_config.CheckboxColumn(f) for f in [*ga.PAGE_FIELDS, "Covered"]})
+        st.dataframe(presence, column_config=cfg, hide_index=True, height=480,
+                     alt="Where each query appears on the page")
+    else:
+        if entry["topics"] is None:
+            with st.spinner("Clustering topics…"):
+                clustered = ga.cluster_queries(queries)
+                entry["topics"] = ga.topic_summary(clustered, page_data) if clustered is not None else ()
+        if not entry["topics"]:
+            st.info("At least 3 distinct queries are needed to find topics.", icon=":material/info:")
+            return
+        topics, members = entry["topics"]
+        st.caption("Queries grouped by shared words (TF-IDF + k-means). Select a topic to see its queries.")
+        event = show_table(topics.drop(columns="Cluster"), alt="Topics of the page with clicks and coverage",
+                           on_select="rerun", selection_mode="single-row", key="topics_table")
+        if event.selection.rows:
+            cluster = topics.iloc[event.selection.rows[0]]["Cluster"]
+            sel = members[members["Cluster"] == cluster].drop(columns="Cluster")
+            show_table(sel.sort_values("Impressions", ascending=False), alt="Queries in the selected topic")
+
+
+STOP_WORDS = {
+    "English": ["and", "but", "is", "the", "to", "in", "for", "on", "with", "as", "by", "at", "from", "of", "a", "an"],
+    "Italian": ["a", "adesso", "ai", "al", "alla", "allo", "che", "con", "da", "dal", "dei", "del", "della",
+                "di", "e", "gli", "il", "in", "la", "le", "lo", "per", "su", "tra", "un", "una", "uno"],
 }
-h3 { color: #00BCD4; text-align: center; }
-</style>
-""", unsafe_allow_html=True)
 
-pd.set_option("styler.render.max_elements", 20000000)
+
+def render_grouper(df: pd.DataFrame) -> None:
+    if "Query" not in df.columns:
+        st.info("Needs the Query dimension.", icon=":material/info:")
+        return
+    with st.container(border=True):
+        c1, c2, c3 = st.columns(3)
+        language = c1.segmented_control("Stop words", list(STOP_WORDS), default="English",
+                                        required=True, key="grp_lang")
+        min_group_size = c2.slider("Minimum queries per group", 1, 50, 2, key="grp_min")
+        ngram_size = c3.slider("Words per group name", 1, 5, 2, key="grp_ngram")
+        with st.expander("Customize stop words", icon=":material/edit:"):
+            custom = st.text_area("One per line", "\n".join(STOP_WORDS[language]), key=f"grp_stop_{language}")
+        stop_words = [w.strip() for w in custom.splitlines() if w.strip()]
+        if st.button("Group queries", type="primary", icon=":material/category:", key="grp_run"):
+            queries = memo("agg_Query", ga.aggregate, "Query")
+            with st.spinner("Grouping…"):
+                st.session_state.groups = ga.group_queries(queries, stop_words, min_group_size, ngram_size)
+
+    if st.session_state.groups is None:
+        return
+    summary, members = st.session_state.groups
+    if summary.empty:
+        st.info("No groups found. Try fewer words per group name or a smaller minimum group size.",
+                icon=":material/info:")
+        return
+    st.caption(f"{len(summary):,} groups. Select a group to see its queries. A query can belong to "
+               "more than one group, so group totals overlap.")
+    event = show_table(summary, alt="Query groups with total clicks and impressions", height=420,
+                       on_select="rerun", selection_mode="single-row", key="groups_table")
+    if event.selection.rows:
+        group = summary.iloc[event.selection.rows[0]]["Group"]
+        sel = members[members["Group"] == group].drop(columns="Group").sort_values("Clicks", ascending=False)
+        st.markdown(f"**Queries in** `{group}`")
+        show_table(sel, alt="Queries in the selected group")
+
+
+def render_performance(service, site: str, request: dict | None) -> None:
+    if request:
+        run_fetch(service, site, request)
+
+    df = st.session_state.df
+    meta = st.session_state.meta
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.title("Performance", icon=":material/query_stats:")
+        if df is not None:
+            st.download_button(
+                "Download CSV", data=lambda: to_zip(df), file_name="gsc_data.zip",
+                mime="application/zip", icon=":material/download:", key="download_zip",
+            )
+    if df is None or meta is None:
+        st.info("Choose the settings in the sidebar and click **Get data**.", icon=":material/arrow_back:")
+        return
+
+    filters = [f"{d} {f['operator']} “{f['filter_value']}”" for d, f in meta["filters"].items()]
+    filters += [f"{d}: {', '.join(v)}" for d, v in meta["filter_lists"].items()]
+    st.caption(
+        f"{meta['site']} · {meta['search_type_label']} · {meta['start']} → {meta['end']} · "
+        f"{', '.join(meta['dimensions'])} · {meta['rows']:,} rows"
+        + (f" · Filters: {'; '.join(filters)}" if filters else "")
+        + (" · final data only" if not meta["fresh"] else "")
+    )
+    section = st.segmented_control(
+        "Report", list(SECTIONS), default="Overview", required=True, key="section",
+        format_func=lambda s: f"{SECTIONS[s]} {s}", label_visibility="collapsed",
+    )
+    if section == "Overview":
+        render_overview(df, st.session_state.totals_df)
+    elif section == "Queries":
+        render_queries(df)
+    elif section == "Pages":
+        render_pages(df)
+    elif section == "Page optimization":
+        render_page_optimization(df)
+    else:
+        render_grouper(df)
+
+
+def render_url_inspection(service, site: str) -> None:
+    st.title("URL inspection", icon=":material/manage_search:")
+    st.caption(f"Property: {site} · Google allows about 2,000 inspections per day per property.")
+    text = st.text_area("URLs to inspect, one per line", height=200, key="urls_to_inspect")
+    urls = list(dict.fromkeys(u.strip() for u in text.splitlines() if u.strip()))
+    if st.button(f"Inspect {len(urls):,} URLs" if urls else "Inspect URLs", type="primary",
+                 icon=":material/search:", disabled=not urls, key="inspect_run"):
+        progress = st.progress(0.0, text="Inspecting…")
+        results = []
+        for i, url in enumerate(urls):
+            results.append(api.inspect_url(service, site, url))
+            progress.progress((i + 1) / len(urls), text=f"Inspected {i + 1:,} of {len(urls):,}")
+        progress.empty()
+        st.session_state.inspection_results = pd.DataFrame(results)
+
+    results = st.session_state.inspection_results
+    if results is not None:
+        with st.container(horizontal=True, vertical_alignment="center"):
+            if "Verdict" in results.columns:
+                for verdict, count in results["Verdict"].value_counts().items():
+                    if verdict == "PASS":
+                        st.badge(f"{verdict}: {count}", color="green")
+                    elif verdict == "FAIL":
+                        st.badge(f"{verdict}: {count}", color="red")
+                    else:
+                        st.badge(f"{verdict or 'ERROR'}: {count}", color="gray")
+            st.download_button("Download CSV", results.to_csv(index=False), file_name="inspection_results.csv",
+                               mime="text/csv", icon=":material/download:", key="inspect_download")
+        st.dataframe(results, hide_index=True, column_config={"URL": st.column_config.LinkColumn("URL")},
+                     alt="URL inspection results")
+
+
+def render_indexing_api() -> None:
+    st.title("Indexing API", icon=":material/send:")
+    with st.expander("How to set up the Indexing API", icon=":material/help:"):
+        st.markdown(
+            "1. Create a project on [Google Cloud Console](https://console.cloud.google.com/).\n"
+            "2. Enable the **Web Search Indexing API**.\n"
+            "3. Create a **service account** and download its JSON key.\n"
+            "4. Add the service account email to the Search Console property as an **owner**.\n\n"
+            "Google supports the Indexing API only for pages with `JobPosting` or "
+            "`BroadcastEvent` structured data."
+        )
+    key_file = st.file_uploader("Service account JSON key", type=["json"], key="sa_json")
+    action = st.segmented_control("Action", ["Update URL", "Remove URL", "Check URL status"],
+                                  default="Update URL", required=True, key="indexing_action")
+    text = st.text_area("URLs, one per line", key="indexing_urls")
+    urls = list(dict.fromkeys(u.strip() for u in text.splitlines() if u.strip()))
+    if st.button("Run", type="primary", icon=":material/play_arrow:", disabled=not (urls and key_file),
+                 key="indexing_run") and key_file is not None:
+        try:
+            service = api.build_indexing_service(key_file.getvalue())
+        except (ValueError, KeyError) as exc:
+            st.error(f"Invalid service account file: {exc}", icon=":material/error:")
+            return
+        results = []
+        for url in urls:
+            try:
+                response = api.indexing_action(service, url, action)
+                results.append({"URL": url, "Result": "OK", "Response": json.dumps(response)})
+            except HttpError as err:
+                results.append({"URL": url, "Result": api.http_error_message(err), "Response": ""})
+        st.session_state.indexing_results = pd.DataFrame(results)
+    if st.session_state.indexing_results is not None:
+        st.dataframe(st.session_state.indexing_results, hide_index=True, alt="Indexing API results")
+
 
 # ---------------------------------------------------------------------------
 # Main app
 # ---------------------------------------------------------------------------
 credentials = authorize_app()
+service = api.build_service(credentials)
 
-if credentials:
-    webmasters_service = build("searchconsole", "v1", credentials=credentials)
+if st.session_state.sites is None:
+    try:
+        st.session_state.sites = api.list_sites(service)
+    except HttpError as err:
+        st.error(f"Could not list your Search Console properties. {api.http_error_message(err)}",
+                 icon=":material/error:")
+        st.stop()
 
-    if not st.session_state.available_sites:
-        site_list = webmasters_service.sites().list().execute()
-        st.session_state.available_sites = [
-            site["siteUrl"] for site in site_list.get("siteEntry", [])
-        ]
+with st.sidebar:
+    st.markdown("### :material/query_stats: GSC InsightHub")
+    if not st.session_state.sites:
+        st.warning("No Search Console properties found for this Google account.", icon=":material/warning:")
+        st.stop()
+    site = st.selectbox("Property", st.session_state.sites, key="site", on_change=clear_data)
+    tool = st.segmented_control(
+        "Tool", ["Performance", "URL inspection", "Indexing API"], default="Performance",
+        required=True, key="tool", width="stretch",
+    )
+    request = performance_settings() if tool == "Performance" else None
+    st.caption("Made by [Cristiano Caggiula](https://www.linkedin.com/in/cristiano-caggiula/)")
 
-    col1, col2 = st.columns([1, 2])
-    with col1:
-        st.session_state.selected_site = st.selectbox(
-            "Select a website:", st.session_state.available_sites
-        )
-    with col2:
-        api_options = [
-            "***GET INSIGHT FROM MY GSC DATA***",
-            "***BULK INSPECT URLS***",
-            "***INDEXING API***",
-        ]
-        api_app = st.radio(
-            "What do you feel like doing?",
-            api_options,
-            captions=["Laugh out loud.", "Get the popcorn.", "I'm feel lucky."],
-            horizontal=True,
-            index=api_options.index(st.session_state.api_app),
-        )
-        if api_app != st.session_state.api_app:
-            st.session_state.api_app = api_app
-            st.rerun()
-
-    st.divider()
-
-    # ===================================================================
-    # GSC DATA
-    # ===================================================================
-    if st.session_state.api_app == "***GET INSIGHT FROM MY GSC DATA***":
-        col1, col2, col3 = st.columns([1, 2, 1])
-        with col1:
-            options_type = {"Web": "web", "News": "news", "Discover": "discover", "Image": "image", "Video": "video", "Web Multimodal (Lens / Circle to Search)": "webMultimodal"}
-            today = datetime.now()
-
-            def get_start_date(option):
-                mapping = {
-                    "Last 7 days": 7, "Last 28 days": 28, "Last 3 months": 90,
-                    "Last 6 months": 180, "Last 12 months": 365, "Last 16 months": 480,
-                }
-                days = mapping.get(option)
-                return today - timedelta(days=days) if days else None
-
-            selected_type_key = st.selectbox("CHANNEL", list(options_type.keys()))
-            selected_type = options_type[selected_type_key]
-            time_options = [
-                "Last 7 days", "Last 28 days", "Last 3 months", "Last 6 months",
-                "Last 12 months", "Last 16 months", "Custom range",
-            ]
-            selected_time_option = st.selectbox("Select range", time_options)
-            if selected_time_option == "Custom range":
-                start_date = st.date_input("Start date", pd.to_datetime(today - timedelta(days=90)))
-                end_date = st.date_input("End date", pd.to_datetime(today))
-            else:
-                start_date = get_start_date(selected_time_option)
-                end_date = today
-
-        with col2:
-            selected_dimensions = st.multiselect(
-                "DIMENSIONS", ["Date", "Page", "Query", "Device", "Country", "BrandedClassification"],
-                default=["Date", "Query", "Page"],
-            )
-            with st.expander("Filters for Dimensions"):
-                unique_key = 0
-                st.session_state.filter_lists = {}
-                for dimension in selected_dimensions:
-                    c1, c2 = st.columns(2)
-                    if dimension == "BrandedClassification":
-                        with c1:
-                            operator = st.selectbox(
-                                f"{dimension} operator", ["equals"], key=f"op_{dimension}",
-                            )
-                        with c2:
-                            branded_choice = st.selectbox(
-                                "Value", ["(all)", "BRANDED", "NON_BRANDED"], key=f"val_{unique_key}",
-                            )
-                        filter_value = "" if branded_choice == "(all)" else branded_choice
-                    else:
-                        with c1:
-                            operator = st.selectbox(
-                                f"{dimension} operator",
-                                ["equals", "contains", "notEquals", "notContains", "includingRegex", "excludingRegex"],
-                                key=f"op_{dimension}",
-                            )
-                        with c2:
-                            filter_value = st.text_input("Value", placeholder="value", key=f"val_{unique_key}")
-                    unique_key += 1
-                    st.session_state.dimension_filters[dimension] = {
-                        "operator": operator, "filter_value": filter_value,
-                    }
-
-                st.caption("Multi-value filters (a dimension can't use both a single and a multi-value filter)")
-                multi_countries = st.text_input(
-                    "Countries (comma-separated ISO alpha-3, e.g. ITA, FRA, DEU)", key="multi_countries",
-                )
-                multi_devices = st.multiselect(
-                    "Devices", ["DESKTOP", "MOBILE", "TABLET"], key="multi_devices",
-                )
-                countries = [c.strip().upper() for c in multi_countries.split(",") if c.strip()]
-                if countries:
-                    st.session_state.filter_lists["country"] = countries
-                    st.session_state.dimension_filters.pop("Country", None)
-                if multi_devices:
-                    st.session_state.filter_lists["device"] = list(multi_devices)
-                    st.session_state.dimension_filters.pop("Device", None)
-
-                branded_active = (
-                    st.session_state.dimension_filters.get("BrandedClassification", {}).get("filter_value")
-                    or "BrandedClassification" in selected_dimensions
-                )
-                if branded_active and st.session_state.dimension_filters.get("Query", {}).get("filter_value"):
-                    st.warning("BrandedClassification can't be combined with a Query filter.")
-
-        with col3:
-            check_box_row = st.radio("SET ROW LIMIT?", ["No", "Yes"])
-            row_limit = (
-                st.number_input("Row limit", min_value=1, max_value=25000, value=25000)
-                if check_box_row == "Yes" else None
-            )
-
-        if st.button("GET DATA ⬇️"):
-            clear_data()
-            if st.session_state.selected_site:
-                dimensions = list(selected_dimensions)
-                progress_bar = st.progress(0)
-                status_text = st.empty()
-                st.session_state.df = pd.DataFrame()
-
-                try:
-                    if row_limit is not None:
-                        with st.spinner("Downloading data with row limit..."):
-                            rows = fetch_data_chunk(
-                                webmasters_service, st.session_state.selected_site,
-                                start_date, end_date, dimensions,
-                                st.session_state.dimension_filters, selected_type, 0, row_limit,
-                                filter_lists=st.session_state.filter_lists,
-                            )
-                            if rows:
-                                st.session_state.df = rows_to_dataframe(rows, dimensions)
-                                st.session_state.data_loaded = True
-                                st.session_state.download_ready = True
-                            else:
-                                st.warning("No data retrieved for the selected period.")
-                            progress_bar.progress(1.0)
-                    else:
-                        total_days = (end_date - start_date).days + 1
-                        completed_days = 0
-                        with st.spinner("Downloading data without row limit..."):
-                            current_date = start_date
-                            while current_date <= end_date:
-                                next_date = current_date + timedelta(days=1)
-                                start_row = 0
-                                while True:
-                                    rows = fetch_data_chunk(
-                                        webmasters_service, st.session_state.selected_site,
-                                        current_date, current_date, dimensions,
-                                        st.session_state.dimension_filters, selected_type,
-                                        start_row, 25000,
-                                        filter_lists=st.session_state.filter_lists,
-                                    )
-                                    if not rows:
-                                        break
-                                    chunk_df = rows_to_dataframe(rows, dimensions)
-                                    st.session_state.df = pd.concat(
-                                        [st.session_state.df, chunk_df], ignore_index=True
-                                    )
-                                    start_row += len(rows)
-                                    status_text.text(f"Rows downloaded this batch: {len(rows)}")
-                                    if len(rows) < 25000:
-                                        break
-                                completed_days += 1
-                                current_date = next_date
-                                progress_bar.progress(completed_days / total_days)
-                            st.session_state.data_loaded = True
-                            st.session_state.download_ready = True
-                            progress_bar.progress(1.0)
-                except HttpError as e:
-                    st.warning(f"HTTP Error: {e}")
-
-        if st.session_state.data_loaded and st.session_state.download_ready:
-            if (
-                st.session_state.df is None
-                or st.session_state.df.empty
-                or "CTR" not in st.session_state.df.columns
-            ):
-                st.warning("No data retrieved from Search Console for the selected parameters.")
-                st.stop()
-
-            zip_buffer = convert_df_to_zip(st.session_state.df)
-            st.download_button(
-                label="Download data ZIP", data=zip_buffer,
-                file_name="data.zip", mime="application/zip",
-            )
-
-            selected2 = option_menu(
-                None,
-                ["GSC DATA OVERVIEW", "QUERIES REPORT", "PAGES REPORT", "PAGE OPTIMIZATION", "QUERIES GROUPER"],
-                icons=["graph-up-arrow", "key", "file-earmark-text", "rocket", "intersect"],
-                menu_icon="cast", default_index=0, orientation="horizontal",
-            )
-
-            df = st.session_state.df
-
-            # ----------------------------------------------------------
-            # OVERVIEW
-            # ----------------------------------------------------------
-            if selected2 == "GSC DATA OVERVIEW":
-                average_ctr_perc = df["CTR"].mean() * 100
-                formatted_ctr_m = f"{average_ctr_perc:.2f}%"
-                st.session_state["average_ctr_perc"] = average_ctr_perc
-                st.session_state["formatted_ctr_m"] = formatted_ctr_m
-
-                with st.container(border=True):
-                    copy_website_data = df.copy()
-                    st.subheader("Website Data")
-                    st.divider()
-                    col1, col2, col3, col4, col5 = st.columns([3, 1, 1, 1, 1])
-                    with col1:
-                        st.write(
-                            f"Performance overview **from** {start_date.strftime('%Y-%m-%d')} "
-                            f"**to** {end_date.strftime('%Y-%m-%d')}"
-                        )
-                        with st.expander("Filters"):
-                            dim_cols = [
-                                c for c in copy_website_data.columns
-                                if c not in ["Date", "Clicks", "Impressions", "CTR", "Position"]
-                            ]
-                            selected_dimension = st.selectbox("Select Dimension", dim_cols)
-                            if selected_dimension == "Query":
-                                search_query = st.text_input("Enter Query (supports regex)")
-                                if search_query:
-                                    copy_website_data = copy_website_data[
-                                        copy_website_data["Query"].str.contains(
-                                            search_query, case=False, regex=True, na=False
-                                        )
-                                    ]
-                            else:
-                                selected_values = st.multiselect(
-                                    f"Select {selected_dimension}",
-                                    options=copy_website_data[selected_dimension].unique(),
-                                )
-                                if selected_values:
-                                    copy_website_data = copy_website_data[
-                                        copy_website_data[selected_dimension].isin(selected_values)
-                                    ]
-                            if not copy_website_data.empty:
-                                min_pos = int(copy_website_data["Position"].min())
-                                max_pos = int(copy_website_data["Position"].max())
-                                min_ctr = float(copy_website_data["CTR"].min() * 100)
-                                max_ctr = float(copy_website_data["CTR"].max() * 100)
-                            else:
-                                min_pos, max_pos, min_ctr, max_ctr = 0, 1, 0.0, 1.0
-                            if min_pos == max_pos:
-                                max_pos += 1
-                            pos_range = st.slider("Select Position Range", min_pos, max_pos, (min_pos, max_pos))
-                            if min_ctr == max_ctr:
-                                max_ctr += 1.0
-                            ctr_range = st.slider("Select CTR Range (%)", min_ctr, max_ctr, (min_ctr, max_ctr))
-                            if not copy_website_data.empty:
-                                copy_website_data = copy_website_data[
-                                    (copy_website_data["Position"] >= pos_range[0])
-                                    & (copy_website_data["Position"] <= pos_range[1])
-                                    & (copy_website_data["CTR"] * 100 >= ctr_range[0])
-                                    & (copy_website_data["CTR"] * 100 <= ctr_range[1])
-                                ]
-                        total_clicks = copy_website_data["Clicks"].sum() if not copy_website_data.empty else 0
-                        total_impressions = copy_website_data["Impressions"].sum() if not copy_website_data.empty else 0
-                        average_position = copy_website_data["Position"].mean() if not copy_website_data.empty else 0
-                        average_ctr = copy_website_data["CTR"].mean() * 100 if not copy_website_data.empty else 0
-                    with col2:
-                        st.metric("Total Clicks", total_clicks)
-                    with col3:
-                        st.metric("Total Impressions", total_impressions)
-                    with col4:
-                        st.metric("Average Position", f"{average_position:.2f}")
-                    with col5:
-                        st.metric("Average CTR", f"{average_ctr:.2f}%")
-
-                    col1, col2 = st.columns(2)
-                    with col1:
-                        st.dataframe(copy_website_data, width=2000, height=520)
-                    with col2:
-                        if not copy_website_data.empty and "Date" in copy_website_data.columns:
-                            df_graf = copy_website_data.groupby("Date").agg({
-                                "Clicks": "sum", "Impressions": "sum", "CTR": "mean", "Position": "mean",
-                            }).reset_index()
-                            df_graf["CTR"] = df_graf["CTR"].apply(lambda ctr: f"{ctr * 100:.2f}")
-                            df_graf["Position"] = df_graf["Position"].apply(lambda pos: round(pos, 2))
-                            options = {
-                                "xAxis": {"type": "category", "data": df_graf["Date"].tolist()},
-                                "yAxis": [
-                                    {"type": "value"},
-                                    {"type": "value", "inverse": True, "show": False},
-                                ],
-                                "grid": {"right": 20, "left": 65, "top": 45, "bottom": 50},
-                                "legend": {"show": True, "top": "top"},
-                                "tooltip": {"trigger": "axis"},
-                                "series": [
-                                    {"type": "line", "name": "Clicks", "data": df_graf["Clicks"].tolist(), "smooth": True},
-                                    {"type": "line", "name": "Impressions", "data": df_graf["Impressions"].tolist(), "smooth": True},
-                                    {"type": "line", "name": "CTR", "data": df_graf["CTR"].tolist(), "smooth": True},
-                                    {"type": "line", "name": "Position", "data": df_graf["Position"].tolist(), "smooth": True, "yAxisIndex": 1},
-                                ],
-                                "backgroundColor": "#0a0e12",
-                            }
-                            st_echarts(option=options, theme="chalk", height=500, width="100%")
-                        else:
-                            st.warning("No graph available without date data.")
-
-            # ----------------------------------------------------------
-            # QUERIES REPORT
-            # ----------------------------------------------------------
-            elif selected2 == "QUERIES REPORT":
-                formatted_ctr_m = st.session_state.get("formatted_ctr_m", "0.00%")
-
-                with st.container(border=True):
-                    st.subheader("1. Queries Performance Report")
-                    st.divider()
-                    if "Query" in selected_dimensions:
-                        df_query_performance = df.groupby("Query").agg({
-                            "Impressions": "sum", "Clicks": "sum", "CTR": "mean", "Position": "mean",
-                        }).reset_index()
-                        df_query_performance["CTR"] = df_query_performance["CTR"] * 100
-                        avg_ctr_query = df_query_performance["CTR"].mean()
-                        avg_position_query = df_query_performance["Position"].mean()
-
-                        fig = px.scatter(
-                            df_query_performance, x="CTR", y="Position", size="Clicks",
-                            hover_data={"Query": True, "CTR": ":.2f", "Position": ":.2f", "Clicks": True},
-                            custom_data=["Query"],
-                        )
-                        fig.update_yaxes(autorange="reversed")
-                        fig.update_traces(
-                            marker=dict(sizemin=4),
-                            hovertemplate="<b>Query:</b> %{customdata[0]}<br><b>CTR:</b> %{x:.2f}%<br><b>Position:</b> %{y:.2f}<br><b>Clicks:</b> %{marker.size}",
-                        )
-                        fig.update_layout(
-                            title="Query Performance Bubble Chart",
-                            paper_bgcolor="rgb(10,14,18)", plot_bgcolor="rgb(10,14,18)",
-                        )
-                        col1, col2, col3, col4 = st.columns([3, 1, 1, 1])
-                        with col2:
-                            st.metric("Queries", df_query_performance["Query"].nunique())
-                        with col3:
-                            st.metric("AVG. CTR", f"{avg_ctr_query:.2f}%")
-                        with col4:
-                            st.metric("AVG. Position", f"{avg_position_query:.2f}")
-                        st.plotly_chart(fig, use_container_width=True)
-
-                if "Page" in df.columns and "Query" in df.columns:
-                    with st.container():
-                        st.subheader("3. Queries Cannibalization Report")
-                        st.divider()
-                        df_can = df.copy()
-                        df_can["Cleaned_Page"] = df_can["Page"].apply(lambda x: x.split("#")[0])
-                        query_page_metrics = df_can.groupby(["Query", "Cleaned_Page"]).agg({
-                            "Position": "mean", "CTR": "mean", "Clicks": "sum", "Impressions": "sum",
-                        }).reset_index()
-                        query_page_group = query_page_metrics.groupby("Query")["Cleaned_Page"].apply(
-                            lambda pages: list(set(pages))
-                        ).reset_index()
-                        query_page_group.columns = ["Query", "Pages"]
-                        cannibalized = query_page_group[query_page_group["Pages"].apply(len) > 1]
-                        cannibalization_report = cannibalized.explode("Pages").merge(
-                            query_page_metrics, left_on=["Query", "Pages"], right_on=["Query", "Cleaned_Page"]
-                        ).drop(columns=["Pages"])
-                        cannibalized["Cannibals Pages"] = cannibalized["Pages"].apply(len)
-                        st.metric("Unique cannibalized queries", cannibalized["Query"].nunique())
-                        st.dataframe(
-                            cannibalized[["Query", "Cannibals Pages"]].sort_values("Cannibals Pages", ascending=False)
-                        )
-                        query_selected = st.selectbox("Select a cannibalized Query", cannibalized["Query"])
-                        st.dataframe(cannibalization_report[cannibalization_report["Query"] == query_selected])
-                else:
-                    st.warning("Add 'Page' to dimensions to show Queries Cannibalization Report")
-
-                analyze_query_performance(df)
-                analyze_query_position_changes(df)
-
-            # ----------------------------------------------------------
-            # PAGES REPORT
-            # ----------------------------------------------------------
-            elif selected2 == "PAGES REPORT":
-                formatted_ctr_m = st.session_state.get("formatted_ctr_m", "0.00%")
-                if "Page" not in df.columns:
-                    st.warning("Add 'Page' to dimensions to show Pages Report")
-                else:
-                    agg = df.groupby("Page").agg({
-                        "Impressions": "sum", "Clicks": "sum", "CTR": "mean", "Position": "mean",
-                    }).reset_index()
-                    agg["CTR_pct"] = agg["Clicks"] / agg["Impressions"]
-                    avg_clicks = agg["Clicks"].mean()
-                    avg_impressions = agg["Impressions"].mean()
-                    avg_position = agg["Position"].mean()
-                    avg_ctr_val = df["CTR"].mean()
-
-                    with st.container(border=True):
-                        st.subheader("1. Pages Health Check Report")
-                        st.divider()
-                        st.metric("Pages", len(agg))
-                        popular = agg[
-                            (agg["CTR_pct"] > avg_ctr_val) & (agg["Clicks"] > avg_clicks)
-                            & (agg["Impressions"] > avg_impressions) & (agg["Position"] < 10)
-                        ].sort_values("Clicks", ascending=False)
-                        with st.expander(":green[BEST PAGES]"):
-                            st.dataframe(popular)
-                    analyze_page_performance(df)
-
-            # ----------------------------------------------------------
-            # PAGE OPTIMIZATION
-            # ----------------------------------------------------------
-            elif selected2 == "PAGE OPTIMIZATION":
-                with st.container(border=True):
-                    st.subheader("1. Queries Coverage Analysis")
-                    st.divider()
-                    if "Page" in df.columns and "Query" in df.columns:
-                        selected_page_on_page = st.selectbox("Select a page", df["Page"].unique())
-                        scan_button = st.button("Analyze Page🤖", key="scan_button")
-                    else:
-                        st.warning("Dimensions must include 'Page' and 'Query'.")
-                        scan_button = False
-                        selected_page_on_page = None
-
-                    if scan_button or st.session_state.scan_started:
-                        if scan_button:
-                            st.session_state.scan_started = True
-                        if selected_page_on_page and selected_page_on_page != st.session_state.selected_page_on_page:
-                            st.session_state.selected_page_on_page = selected_page_on_page
-                            with st.spinner("Fetching page data..."):
-                                st.session_state.page_data = fetch_page_data(selected_page_on_page)
-
-                        if st.session_state.page_data and st.session_state.selected_page_on_page:
-                            page_data = df[df["Page"] == st.session_state.selected_page_on_page][
-                                ["Query", "Clicks", "Impressions", "CTR", "Position"]
-                            ]
-                            grouped_page_data = aggregate_queries(page_data)
-                            for warning in st.session_state.page_data.get("warnings", []):
-                                st.warning(warning)
-                            keyword_presence = analyze_keywords(st.session_state.page_data, grouped_page_data)
-                            keyword_df = pd.DataFrame(keyword_presence)
-                            st.dataframe(keyword_df)
-                            st.subheader("Prioritize the Optimization of These Queries")
-                            st.dataframe(get_opportunity_keywords(grouped_page_data, keyword_presence))
-
-                with st.container(border=True):
-                    st.subheader("2. Page Topics")
-                    st.divider()
-                    if st.session_state.page_data and st.session_state.selected_page_on_page:
-                        page_data = df[df["Page"] == st.session_state.selected_page_on_page][
-                            ["Query", "Clicks", "Impressions", "CTR", "Position"]
-                        ]
-                        grouped_page_data = aggregate_queries(page_data)
-                        with st.spinner("Clustering topics..."):
-                            clustered_keywords, _ = cluster_keywords(grouped_page_data)
-                            if clustered_keywords is not None and "Cluster" in clustered_keywords.columns:
-                                cluster_names = get_cluster_names(clustered_keywords)
-                                clustered_keywords = analyze_topic_coverage(
-                                    st.session_state.page_data, clustered_keywords
-                                )
-                                for cluster in clustered_keywords["Cluster"].unique():
-                                    cluster_df = clustered_keywords[clustered_keywords["Cluster"] == cluster]
-                                    covered = cluster_df["Covered"].sum()
-                                    total = len(cluster_df)
-                                    pct = (covered / total * 100) if total else 0
-                                    with st.expander(
-                                        f"**{cluster_names[cluster].upper()}** | "
-                                        f"Clicks {cluster_df['Clicks'].sum()} | "
-                                        f"Coverage {pct:.2f}%"
-                                    ):
-                                        st.dataframe(cluster_df)
-
-            # ----------------------------------------------------------
-            # QUERIES GROUPER
-            # ----------------------------------------------------------
-            elif selected2 == "QUERIES GROUPER":
-                st.subheader("Queries Grouper")
-                col1, col2 = st.columns([1, 2])
-                with col1:
-                    language = st.selectbox("Language", ["English", "Italian"])
-                    default_stop_words = (
-                        ["and", "but", "is", "the", "to", "in", "for", "on", "with", "as", "by", "at", "from"]
-                        if language == "English"
-                        else ["a", "adesso", "ai", "al", "alla", "che", "con", "da", "di", "e", "il", "la", "le", "per", "un", "una"]
-                    )
-                    with st.expander("Customize Stop Words"):
-                        custom = st.text_area("One per line", "\n".join(default_stop_words))
-                        stop_words = [w.strip() for w in custom.split("\n") if w.strip()]
-                with col2:
-                    min_group_size = st.slider("Minimum Group Size", 1, 50, 2)
-                    ngram_size = st.slider("Length of the keyword", 1, 5, 2)
-
-                if st.button("Start Grouping ▶"):
-                    with st.spinner("Grouping..."):
-                        if "Query" in df.columns and "Clicks" in df.columns:
-                            df_cleaned = remove_duplicates_and_sum_clicks(df, "Query", "Clicks")
-                            st.session_state.keyword_groups = group_keywords(
-                                df_cleaned, stop_words, min_group_size, ngram_size, "Query"
-                            )
-                            st.session_state.click_totals = calculate_click_totals(
-                                df_cleaned, st.session_state.keyword_groups, "Query", "Clicks"
-                            )
-                        else:
-                            st.warning("DataFrame must contain 'Query' and 'Clicks'.")
-
-                if st.session_state.keyword_groups is not None and st.session_state.click_totals:
-                    sorted_groups = sorted(st.session_state.click_totals.items(), key=lambda x: x[1], reverse=True)
-                    overview = []
-                    for group, total_clicks in sorted_groups:
-                        kws = st.session_state.keyword_groups[
-                            st.session_state.keyword_groups["Group"] == group
-                        ]["Keywords"].tolist()
-                        overview.append({"Group": group, "Total Clicks": total_clicks, "Keywords": ", ".join(kws)})
-                    overview_df = pd.DataFrame(overview)
-                    st.dataframe(overview_df.drop(columns=["Keywords"]))
-                    selected_group = st.selectbox("Select a Group", overview_df["Group"])
-                    if selected_group:
-                        kws = st.session_state.keyword_groups[
-                            st.session_state.keyword_groups["Group"] == selected_group
-                        ]["Keywords"].tolist()
-                        st.dataframe(df[df["Query"].isin(kws)][["Query", "Clicks"]])
-
-    # ===================================================================
-    # BULK URL INSPECTION
-    # ===================================================================
-    elif st.session_state.api_app == "***BULK INSPECT URLS***":
-        st.subheader("BULK INSPECT URLs")
-        st.session_state.urls_to_inspect = st.text_area(
-            "Insert URLs to inspect (one per line):",
-            value=st.session_state.urls_to_inspect,
-            height=200,
-        ).rstrip()
-
-        if st.button("URL INSPECTION 🕵️‍♂️"):
-            if st.session_state.selected_site:
-                urls = [u.strip() for u in st.session_state.urls_to_inspect.splitlines() if u.strip()]
-                results = []
-                progress_placeholder = st.empty()
-                start_time = time.time()
-
-                with st.spinner("Inspecting URLs..."):
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                        futures = {
-                            executor.submit(
-                                inspect_url, url, webmasters_service, st.session_state.selected_site
-                            ): url for url in urls
-                        }
-                        for idx, future in enumerate(concurrent.futures.as_completed(futures)):
-                            try:
-                                results.append(future.result())
-                            except Exception as e:
-                                results.append({"url": futures[future], "response": str(e)})
-                            elapsed = time.time() - start_time
-                            eta = (elapsed / (idx + 1)) * (len(urls) - idx - 1)
-                            progress_placeholder.write(
-                                f"Processing {idx + 1}/{len(urls)} — ETA {int(eta // 60)}m {int(eta % 60)}s"
-                            )
-
-                progress_placeholder.empty()
-                index_results = pd.DataFrame(results)
-                st.dataframe(index_results.drop(columns=["response"], errors="ignore"))
-                st.download_button(
-                    "Download results as CSV",
-                    index_results.to_csv(index=False),
-                    file_name="inspection_results.csv",
-                    mime="text/csv",
-                )
-
-    # ===================================================================
-    # INDEXING API
-    # ===================================================================
-    elif st.session_state.api_app == "***INDEXING API***":
-        with st.expander("How to use the Google Indexing API"):
-            st.markdown("""
-            1. Create a project on [Google Cloud Console](https://console.cloud.google.com/)
-            2. Enable **Indexing API**
-            3. Create a **Service Account** and download the JSON key
-            4. Add the service account to **Google Search Console** as owner/user
-            """)
-
-        st.session_state.json_file = st.file_uploader(
-            "Upload Google Cloud JSON credentials file", type=["json"]
-        )
-        st.session_state.action = st.selectbox(
-            "Action", ["Update URL", "Remove URL", "Check URL Status"],
-            index=["Update URL", "Remove URL", "Check URL Status"].index(st.session_state.action),
-        )
-        st.session_state.urls = st.text_area("Enter URLs:", st.session_state.urls)
-
-        if st.button("Execute"):
-            if not st.session_state.urls or not st.session_state.json_file:
-                st.error("Enter URLs and upload the JSON file.")
-            else:
-                sa_creds = service_account.Credentials.from_service_account_info(
-                    json.load(st.session_state.json_file)
-                )
-                indexing_service = build("indexing", "v3", credentials=sa_creds)
-                for url in st.session_state.urls.splitlines():
-                    url = url.strip()
-                    if not url:
-                        continue
-                    try:
-                        if st.session_state.action == "Update URL":
-                            body = {"url": url, "type": "URL_UPDATED"}
-                            response = indexing_service.urlNotifications().publish(body=body).execute()
-                            st.success(f"Updated: {url}")
-                        elif st.session_state.action == "Remove URL":
-                            body = {"url": url, "type": "URL_DELETED"}
-                            response = indexing_service.urlNotifications().publish(body=body).execute()
-                            st.success(f"Removed: {url}")
-                        else:
-                            response = indexing_service.urlNotifications().getMetadata(url=url).execute()
-                        st.json(response)
-                    except HttpError as e:
-                        error_content = json.loads(e.content.decode("utf-8"))
-                        st.error(f"HTTP {e.status_code}: {error_content['error']['message']}")
-                    except Exception as e:
-                        st.error(str(e))
+if tool == "Performance":
+    render_performance(service, site, request)
+elif tool == "URL inspection":
+    render_url_inspection(service, site)
+else:
+    render_indexing_api()
