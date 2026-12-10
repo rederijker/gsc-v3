@@ -13,7 +13,7 @@ import re
 import secrets
 import zipfile
 from datetime import date, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 import pandas as pd
 import streamlit as st
@@ -206,6 +206,7 @@ _DEFAULTS = {
     "sites": None,
     "df": None,          # performance rows
     "totals_df": None,   # daily property totals (match the GSC chart)
+    "prev_totals_df": None,  # property totals of the period right before
     "meta": None,        # parameters of the loaded data
     "memo": {},          # analysis results for the loaded data
     "page_cache": {},    # downloaded pages for on-page analysis
@@ -221,6 +222,7 @@ for _key, _val in _DEFAULTS.items():
 def clear_data() -> None:
     st.session_state.df = None
     st.session_state.totals_df = None
+    st.session_state.prev_totals_df = None
     st.session_state.meta = None
     st.session_state.memo = {}
     st.session_state.groups = None
@@ -275,15 +277,36 @@ def column_config(df: pd.DataFrame) -> dict:
             cfg[col] = st.column_config.NumberColumn(label, format="percent")
         elif base == "Position":
             cfg[col] = st.column_config.NumberColumn(label, format="%.1f")
-        elif base in ("Clicks", "Impressions"):
+        elif base in ("Clicks", "Impressions", "Potential", "Queries"):
             cfg[col] = st.column_config.NumberColumn(label, format="localized")
         elif label != col:
             cfg[col] = st.column_config.Column(label)
     return cfg
 
 
-def show_table(df: pd.DataFrame, alt: str, **kwargs):
-    return st.dataframe(df, column_config=column_config(df), hide_index=True, alt=alt, **kwargs)
+def _request_detail(click_key: str, dim: str, values: list) -> None:
+    click = st.session_state.get(click_key)
+    if click is not None and 0 <= click.row < len(values):
+        st.session_state.detail_request = (dim, values[click.row])
+
+
+def show_table(df: pd.DataFrame, alt: str, *, details: tuple[str, str] | None = None, **kwargs):
+    """Dataframe with the app's number formats.
+
+    details=(dimension, table id) adds a View button on each row that opens
+    the detail drawer of that query or page.
+    """
+    cfg = column_config(df)
+    if details is not None and details[0] in df.columns and not df.empty:
+        dim, table_id = details
+        click_key = f"view_{table_id}"
+        df = df.copy()
+        df.insert(0, "Details", ":material/visibility: View")
+        cfg["Details"] = st.column_config.ButtonColumn(
+            "", type="tertiary", pinned=True, help=f"Open the {dim.lower()} details",
+            key=click_key, on_click=_request_detail, args=(click_key, dim, df[dim].tolist()),
+        )
+    return st.dataframe(df, column_config=cfg, hide_index=True, alt=alt, **kwargs)
 
 
 def short_label(value: str) -> str:
@@ -306,37 +329,111 @@ def fmt_int(value: float) -> str:
 # ---------------------------------------------------------------------------
 # Charts
 # ---------------------------------------------------------------------------
-def trend_chart(daily: pd.DataFrame, alt: str) -> None:
-    data = daily[["Date", "Clicks", "Impressions", "CTR", "Position"]].copy()
+# Same colors and layout as the Search Console chart: clicks on the left axis,
+# impressions on the right one, both starting at zero.
+_SERIES = {
+    "Clicks": (0, "%,d", "#4285F4"), "Impressions": (1, "%,d", "#7E57C2"),
+    "CTR": (2, "percent", "#00897B"), "Position": (3, "%.1f", "#E8710A"),
+}
+PREV_SUFFIX = " · previous period"
+MA_NAME = "Clicks · 7-day average"
+
+
+def trend_chart(daily: pd.DataFrame, alt: str, *, prev: pd.DataFrame | None = None,
+                moving_avg: bool = False, mark_date: str | None = None,
+                periods: ga.Periods | None = None, height: int = 360) -> None:
+    """Clicks/impressions/CTR/position over time.
+
+    prev: Clicks and Impressions of the previous period with dates already
+    aligned to `daily` (dashed lines). mark_date: a vertical line at that
+    x value. periods: shades comparison periods A and B.
+    """
+    data = daily[["Date", *ga.METRICS]].copy()
     data["Position"] = data["Position"].round(1)
-    series = [
-        ("Clicks", 0, "%,d"), ("Impressions", 1, "%,d"),
-        ("CTR", 2, "percent"), ("Position", 3, "%.1f"),
-    ]
+    selected = {"CTR": False, "Position": False}
+    series: list[dict[str, Any]] = []
+    for name, (axis, fmt, color) in _SERIES.items():
+        series.append({
+            "type": "line", "name": name, "yAxisIndex": axis, "showSymbol": False,
+            "encode": {"x": "Date", "y": name}, "color": color, "tooltip": {"valueFormatter": fmt},
+        })
+    if moving_avg:
+        data[MA_NAME] = daily["Clicks"].rolling(7, min_periods=7).mean().round(1)
+        series.append({
+            "type": "line", "name": MA_NAME, "yAxisIndex": 0, "showSymbol": False,
+            "encode": {"x": "Date", "y": MA_NAME}, "color": "#1A3A8F", "lineStyle": {"width": 3},
+            "tooltip": {"valueFormatter": "%.1f"},
+        })
+    if prev is not None and not prev.empty:
+        renamed = prev[["Date", "Clicks", "Impressions"]].rename(
+            columns={"Clicks": f"Clicks{PREV_SUFFIX}", "Impressions": f"Impressions{PREV_SUFFIX}"})
+        data = data.merge(renamed, on="Date", how="left")
+        for name in ("Clicks", "Impressions"):
+            axis, fmt, color = _SERIES[name]
+            series.append({
+                "type": "line", "name": f"{name}{PREV_SUFFIX}", "yAxisIndex": axis, "showSymbol": False,
+                "encode": {"x": "Date", "y": f"{name}{PREV_SUFFIX}"}, "color": color,
+                "lineStyle": {"type": "dashed", "opacity": 0.6}, "tooltip": {"valueFormatter": fmt},
+            })
+        selected[f"Impressions{PREV_SUFFIX}"] = False
+    if mark_date:
+        series[0]["markLine"] = {
+            "silent": True, "symbol": "none", "label": {"formatter": "{b}"},
+            "lineStyle": {"type": "dashed", "color": "#5F6368"},
+            "data": [{"name": "Period B starts", "xAxis": mark_date}],
+        }
+    if periods is not None:
+        series[0]["markArea"] = {
+            "silent": True, "label": {"position": "insideTop", "color": "#5F6368"},
+            "data": [
+                [{"name": "A", "xAxis": str(periods.first_start), "itemStyle": {"color": "rgba(239,68,68,0.07)"}},
+                 {"xAxis": str(periods.first_end)}],
+                [{"name": "B", "xAxis": str(periods.second_start), "itemStyle": {"color": "rgba(16,185,129,0.09)"}},
+                 {"xAxis": str(periods.second_end)}],
+            ],
+        }
     st.echarts_chart(
         {
             "dataset": {"source": data},
-            "legend": {"selected": {"CTR": False, "Position": False}},
+            "legend": {"selected": selected, "type": "scroll"},
             "tooltip": {"trigger": "axis"},
-            "grid": {"left": 16, "right": 16, "top": 40, "bottom": 30},
-            "xAxis": {"type": "category"},
+            "grid": {"left": 16, "right": 16, "top": 48, "bottom": 30, "containLabel": True},
+            "xAxis": {"type": "category", "boundaryGap": False},
             "yAxis": [
-                {"type": "value", "show": False},
-                {"type": "value", "show": False},
-                {"type": "value", "show": False},
+                {"type": "value", "name": "Clicks", "min": 0, "axisLabel": {"formatter": "compact"}},
+                {"type": "value", "name": "Impressions", "min": 0, "position": "right",
+                 "splitLine": {"show": False}, "axisLabel": {"formatter": "compact"}},
+                {"type": "value", "show": False, "min": 0},
                 {"type": "value", "show": False, "inverse": True},
             ],
-            "dataZoom": [{"type": "inside"}],
-            "series": [
-                {
-                    "type": "line", "name": name, "yAxisIndex": axis, "showSymbol": False,
-                    "encode": {"x": "Date", "y": name},
-                    "tooltip": {"valueFormatter": fmt},
-                }
-                for name, axis, fmt in series
-            ],
+            "series": series,
         },
-        height=360,
+        height=height,
+        alt=alt,
+    )
+
+
+def bar_breakdown(data: pd.DataFrame, dim: str, alt: str) -> None:
+    """Horizontal clicks bars for a dimension, impressions/CTR/position in the tooltip."""
+    top = data.head(12).iloc[::-1]
+    source = pd.DataFrame({
+        dim: top[dim].map(short_label) if dim == "Page" else top[dim].astype(str),
+        "Clicks": top["Clicks"], "Impressions": top["Impressions"],
+        "CTR %": (top["CTR"] * 100).round(2), "Position": top["Position"].round(1),
+    })
+    st.echarts_chart(
+        {
+            "dataset": {"source": source},
+            "tooltip": {"trigger": "item"},
+            "grid": {"left": 8, "right": 24, "top": 10, "bottom": 10, "containLabel": True},
+            "xAxis": {"type": "value", "axisLabel": {"formatter": "compact"}},
+            "yAxis": {"type": "category", "axisLabel": {"width": 260, "overflow": "truncate"}},
+            "series": [{
+                "type": "bar", "color": "#4285F4",
+                "encode": {"y": dim, "x": "Clicks", "tooltip": ["Clicks", "Impressions", "CTR %", "Position"]},
+            }],
+        },
+        height=40 + 28 * len(source),
         alt=alt,
     )
 
@@ -356,8 +453,9 @@ def movers_chart(perf: pd.DataFrame, key: str, noun: str) -> None:
         {
             "dataset": {"source": data},
             "tooltip": {"trigger": "axis", "valueFormatter": "%+,d"},
-            "grid": {"left": 8, "right": 24, "top": 10, "bottom": 10, "containLabel": True},
-            "xAxis": {"type": "value"},
+            "grid": {"left": 8, "right": 24, "top": 10, "bottom": 36, "containLabel": True},
+            "xAxis": {"type": "value", "name": "Click change (B − A)", "nameLocation": "middle",
+                      "nameGap": 28},
             "yAxis": {"type": "category", "axisLabel": {"width": 260, "overflow": "truncate"}},
             "visualMap": {
                 "show": False, "dimension": 1,
@@ -365,8 +463,8 @@ def movers_chart(perf: pd.DataFrame, key: str, noun: str) -> None:
             },
             "series": [{"type": "bar", "encode": {"y": "Name", "x": "Click change"}}],
         },
-        height=60 + 24 * len(data),
-        alt=f"Biggest click gains and losses by {noun}",
+        height=90 + 24 * len(data),
+        alt=f"Top 10 {noun} by clicks lost and gained between period A and period B",
     )
 
 
@@ -455,14 +553,19 @@ def performance_settings() -> dict | None:
     return None
 
 
-def run_fetch(service, site: str, req: dict) -> None:
+FETCH_WORKERS = 5  # parallel day downloads; well below the Search Console per-site quota
+
+
+def run_fetch(service, site: str, req: dict, service_factory=None) -> None:
     clear_data()
     progress = st.progress(0.0, text="Downloading data…")
+    prev_start, prev_end = api.previous_range(req["start"], req["end"])
     try:
         df = api.fetch_rows(
             service, site, req["start"], req["end"], req["dimensions"], req["search_type"],
             req["filters"], req["filter_lists"], row_limit=req["row_limit"], fresh_data=req["fresh"],
             on_progress=lambda frac, text: progress.progress(frac, text=f"Downloading… {text}"),
+            service_factory=service_factory, workers=FETCH_WORKERS,
         )
         totals = api.fetch_property_totals(
             service, site, req["start"], req["end"], req["search_type"],
@@ -472,13 +575,22 @@ def run_fetch(service, site: str, req: dict) -> None:
         progress.empty()
         st.error(api.http_error_message(err), icon=":material/error:")
         return
+    try:
+        prev_totals = api.fetch_property_totals(
+            service, site, prev_start, prev_end, req["search_type"],
+            req["filters"], req["filter_lists"], fresh_data=req["fresh"],
+        )
+    except HttpError:
+        prev_totals = None  # only used for the optional comparison
     progress.empty()
     if df.empty:
         st.warning("Search Console returned no data for these settings.", icon=":material/warning:")
         return
     st.session_state.df = df
     st.session_state.totals_df = totals
-    st.session_state.meta = {**req, "site": site, "rows": len(df), "columns": list(df.columns)}
+    st.session_state.prev_totals_df = prev_totals
+    st.session_state.meta = {**req, "site": site, "rows": len(df), "columns": list(df.columns),
+                             "prev_start": prev_start, "prev_end": prev_end}
 
 
 # ---------------------------------------------------------------------------
@@ -504,7 +616,11 @@ def kpi_row(values: dict, spark: pd.DataFrame | None = None, deltas: dict | None
             )
 
 
-def render_overview(df: pd.DataFrame, totals: pd.DataFrame | None) -> None:
+BREAKDOWN_DIMENSIONS = {"Device": "Device", "Country": "Country", "BrandedClassification": "Branded"}
+
+
+def render_overview(df: pd.DataFrame, totals: pd.DataFrame | None,
+                    prev_totals: pd.DataFrame | None, meta: dict) -> None:
     dims = [c for c in df.columns if c not in ga.METRICS and c != "Date"]
     pos_lo, pos_hi = math.floor(df["Position"].min()), math.ceil(df["Position"].max())
     pos_hi = max(pos_hi, pos_lo + 1)
@@ -538,9 +654,19 @@ def render_overview(df: pd.DataFrame, totals: pd.DataFrame | None) -> None:
         values = ga.summarize(rows)
         daily = ga.daily_series(rows) if "Date" in rows.columns and not rows.empty else None
 
+    # The previous period exists only as property totals, so it can't be
+    # compared with filtered rows.
+    prev_available = use_totals and prev_totals is not None and not prev_totals.empty
+    compare_prev = prev_available and bool(st.session_state.get("ov_prev"))
+
     source = ("Property totals, same as the Search Console chart (anonymized queries included)."
               if use_totals else "Sum of the table rows.")
-    kpi_row(values, spark=daily, helps={k: source for k in ga.METRICS})
+    deltas = None
+    if compare_prev and prev_totals is not None:
+        prev_values = ga.summarize(prev_totals)
+        deltas = {m: values[m] - prev_values[m] for m in ga.METRICS}
+        deltas["_description"] = "vs previous period"
+    kpi_row(values, spark=daily, deltas=deltas, helps={k: source for k in ga.METRICS})
 
     if use_totals:
         row_clicks = float(df["Clicks"].sum())
@@ -556,27 +682,147 @@ def render_overview(df: pd.DataFrame, totals: pd.DataFrame | None) -> None:
 
     with st.container(border=True):
         if daily is not None and not daily.empty:
-            trend_chart(daily, alt="Daily clicks, impressions, CTR and average position")
+            overview_chart(daily, prev_totals if compare_prev else None, prev_available, meta)
         else:
             st.caption("Add the Date dimension to see the trend chart.")
+
+    breakdowns = [d for d in BREAKDOWN_DIMENSIONS if d in rows.columns]
+    if breakdowns and not rows.empty:
+        with st.container(border=True):
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.markdown("**Clicks by**")
+                dim = st.segmented_control(
+                    "Breakdown", breakdowns, default=breakdowns[0], required=True, key="ov_breakdown",
+                    format_func=lambda d: BREAKDOWN_DIMENSIONS[d], label_visibility="collapsed",
+                ) or breakdowns[0]
+            data = ga.aggregate(rows, dim).sort_values("Clicks", ascending=False)
+            st.caption("Sum of the table rows (anonymized queries are not included)."
+                       + (" Top 12 shown." if len(data) > 12 else ""))
+            bar_breakdown(data, dim, alt=f"Clicks by {BREAKDOWN_DIMENSIONS[dim].lower()}")
 
     show_table(rows, alt="Search Console performance rows", height=420)
 
 
-def render_period_changes(df: pd.DataFrame, key: str, noun: str) -> None:
-    """Half-vs-half comparison with loss analysis (shared by queries and pages)."""
-    result = memo(f"compare_{key}", ga.compare_periods, key)
+def overview_chart(daily: pd.DataFrame, prev_totals: pd.DataFrame | None, prev_available: bool,
+                   meta: dict) -> None:
+    with st.container(horizontal=True, vertical_alignment="center"):
+        granularity = st.segmented_control(
+            "Granularity", list(ga.GRANULARITIES), default="Daily", required=True, key="ov_freq",
+            label_visibility="collapsed",
+        ) or "Daily"
+        st.toggle(
+            "Compare to previous period", key="ov_prev", disabled=not prev_available,
+            help=(f"Dashed lines: {meta['prev_start']} → {meta['prev_end']}, the same number of days "
+                  "right before, aligned day by day. KPIs show the change." if prev_available else
+                  "Available with property totals only: clear the row filters."),
+        )
+        moving_avg = st.toggle("7-day average", key="ov_ma", disabled=granularity != "Daily",
+                               help="Smooths out the weekday / weekend cycle. Daily view only.")
+    freq = ga.GRANULARITIES[granularity]
+    n_days = (meta["end"] - meta["start"]).days + 1
+    prev = None
+    if prev_totals is not None and not prev_totals.empty:
+        prev = ga.shift_dates(prev_totals, n_days)
+        prev = ga.resample(prev, freq) if freq != "D" else prev
+    chart = ga.resample(daily, freq) if freq != "D" else daily
+
+    split = st.session_state.get("_split_date") if st.session_state.get("_compare_mode") == DATE_SPLIT else None
+    mark = None
+    if split is not None and meta["start"] < split <= meta["end"]:
+        mark = ga.period_start(pd.Series([split]), freq).iloc[0]
+
+    unit = {"W": "week", "M": "month"}.get(freq)
+    trend_chart(chart, alt=f"{granularity} clicks, impressions, CTR and average position", prev=prev,
+                moving_avg=bool(moving_avg) and freq == "D", mark_date=mark)
+    notes = []
+    if unit and "Complete" in chart.columns:
+        if not (chart["Complete"].iloc[0] and chart["Complete"].iloc[-1]):
+            notes.append(f"The first or last {unit} is partial (fewer days of data), so it looks lower.")
+    if prev is not None:
+        prev_days = prev_totals["Date"].nunique() if prev_totals is not None else 0
+        notes.append(f"Dashed lines: previous period {meta['prev_start']} → {meta['prev_end']}"
+                     + (f" (only {prev_days} of {n_days} days available)." if prev_days < n_days else "."))
+    if mark:
+        notes.append(f"Vertical line: comparison split date {split} (set in Queries or Pages).")
+    if notes:
+        st.caption(" ".join(notes))
+
+
+HALVES = "First half vs second half"
+DATE_SPLIT = "Before vs after a date"
+
+
+def comparison_settings(df: pd.DataFrame) -> date | None:
+    """How Traffic changes and Position changes split the data in two periods.
+
+    Returns the split date, or None for two equal halves. The choice is kept
+    in "_compare_mode"/"_split_date" so it survives switching sections (and
+    marks the overview chart).
+    """
+    if "Date" not in df.columns:
+        return None
+    dates = pd.to_datetime(df["Date"]).dt.date
+    start, end = dates.min(), dates.max()
+    if (end - start).days < 1:
+        return None
+    lo, hi = start + timedelta(days=1), end
+    state = st.session_state
+    if state.get("_compare_mode") not in (HALVES, DATE_SPLIT):
+        state._compare_mode = HALVES
+    if not isinstance(state.get("_split_date"), date) or not lo <= state._split_date <= hi:
+        state._split_date = start + (end - start) / 2 + timedelta(days=1)
+    # Widgets read their value from the mirrors every run, so the choice
+    # survives sections where these widgets are not shown.
+    state.compare_mode = state._compare_mode
+    state.split_date = state._split_date
+
+    mode = state._compare_mode
+    label = ("Compare: first vs second half" if mode == HALVES
+             else f"Compare: before vs after {state._split_date}")
+    with st.popover(label, icon=":material/compare_arrows:"):
+        st.caption("Used by **Traffic changes** and **Position changes**.")
+        st.segmented_control("Periods", [HALVES, DATE_SPLIT], required=True, key="compare_mode",
+                             on_change=_sync_mirror, args=("compare_mode",))
+        if mode == DATE_SPLIT:
+            st.date_input(
+                "Period B starts on", min_value=lo, max_value=hi, key="split_date",
+                on_change=_sync_mirror, args=("split_date",),
+                help="For example a Google core update, a migration or a release. Period A is the "
+                     "same number of days right before, so the two periods stay comparable.",
+            )
+    return state._split_date if mode == DATE_SPLIT else None
+
+
+def _sync_mirror(widget: str) -> None:
+    value = st.session_state.get(widget)
+    if value is not None:
+        st.session_state[f"_{widget}"] = value
+
+
+def periods_caption(p: ga.Periods, split: date | None) -> str:
+    text = (f"**Period A** {p.first_start} → {p.first_end} vs **period B** {p.second_start} → "
+            f"{p.second_end} ({p.days} days each).")
+    if split is not None:
+        text += " The window is as long as the data allows on both sides of the date."
+    elif p.skipped_day:
+        text += f" {p.skipped_day} is left out so both periods have the same length."
+    return text + " Totals are the sum of the table rows."
+
+
+def render_period_changes(df: pd.DataFrame, key: str, noun: str, split: date | None) -> None:
+    """Period A vs period B with loss analysis (shared by queries and pages)."""
+    result = memo(f"compare_{key}", ga.compare_periods, key, split)
     if result is None:
         st.info(f"Needs the Date and {key} dimensions and at least 2 days of data.",
                 icon=":material/info:")
         return
     perf, summary = result
     p = summary["periods"]
-    skipped = f" {p.skipped_day} is left out so both periods have the same length." if p.skipped_day else ""
-    st.caption(
-        f"**Period A** {p.first_start} → {p.first_end} vs **period B** {p.second_start} → "
-        f"{p.second_end} ({p.days} days each).{skipped} Totals are the sum of the table rows."
-    )
+    st.caption(periods_caption(p, split))
+    daily = memo("daily_rows", ga.daily_series)
+    with st.container(border=True):
+        trend_chart(daily, alt="Daily clicks and impressions with period A and period B shaded",
+                    periods=p, height=260)
     a, b = summary["A"], summary["B"]
     deltas = {m: b[m] - a[m] for m in ga.METRICS}
     deltas["_description"] = "vs period A"
@@ -610,10 +856,13 @@ def render_period_changes(df: pd.DataFrame, key: str, noun: str) -> None:
             )
             cols = [key, "Clicks_A", "Clicks_B", "Clicks_Change", "Share_of_Loss", "Cumulative_Share",
                     "Impressions_Change", "Position_A", "Position_B", "Position_Change"]
-            show_table(selected[cols], alt=f"{noun.capitalize()} that explain most of the lost clicks")
+            show_table(selected[cols], alt=f"{noun.capitalize()} that explain most of the lost clicks",
+                       details=(key, f"loss_{key}"))
 
     with st.container(border=True):
-        st.markdown("**Biggest movers**")
+        st.markdown(f"**Biggest click changes** · top 10 {noun} by clicks lost and gained")
+        st.caption("Change in clicks between period A and period B (B − A). "
+                   "Red bars lost clicks, green bars gained clicks.")
         movers_chart(perf, key, noun)
 
     cols = [key, "Clicks_A", "Clicks_B", "Clicks_Change", "Clicks_Change_Pct",
@@ -625,22 +874,24 @@ def render_period_changes(df: pd.DataFrame, key: str, noun: str) -> None:
         f":material/trending_flat: No change ({counts['No change']:,})",
     ])
     with lost_tab:
-        show_table(perf[perf["Status"] == "Lost"][cols], alt=f"{noun.capitalize()} that lost clicks")
+        show_table(perf[perf["Status"] == "Lost"][cols], alt=f"{noun.capitalize()} that lost clicks",
+                   details=(key, f"lost_{key}"))
     with gained_tab:
         show_table(perf[perf["Status"] == "Gained"].sort_values("Clicks_Change", ascending=False)[cols],
-                   alt=f"{noun.capitalize()} that gained clicks")
+                   alt=f"{noun.capitalize()} that gained clicks", details=(key, f"gained_{key}"))
     with same_tab:
         show_table(perf[perf["Status"] == "No change"].sort_values("Impressions_B", ascending=False)[cols],
-                   alt=f"{noun.capitalize()} with unchanged clicks")
+                   alt=f"{noun.capitalize()} with unchanged clicks", details=(key, f"same_{key}"))
 
 
-def render_position_changes(df: pd.DataFrame, key: str, noun: str) -> None:
-    result = memo(f"compare_{key}", ga.compare_periods, key)
+def render_position_changes(df: pd.DataFrame, key: str, noun: str, split: date | None) -> None:
+    result = memo(f"compare_{key}", ga.compare_periods, key, split)
     if result is None:
         st.info(f"Needs the Date and {key} dimensions and at least 2 days of data.",
                 icon=":material/info:")
         return
     perf, summary = result
+    st.caption(periods_caption(summary["periods"], split))
     with st.container(horizontal=True, vertical_alignment="bottom"):
         tolerance = st.number_input("Ignore moves smaller than", 0.0, 10.0, 0.1, step=0.1,
                                     format="%.1f", key=f"pos_tol_{key}", width=220)
@@ -666,13 +917,50 @@ def render_position_changes(df: pd.DataFrame, key: str, noun: str) -> None:
     ])
     for tab, name in zip(tabs, ["improved", "worsened", "stable", "new", "dropped"]):
         with tab:
-            show_table(res[name][cols], alt=f"{noun.capitalize()} with {name} position")
+            show_table(res[name][cols], alt=f"{noun.capitalize()} with {name} position",
+                       details=(key, f"pos_{name}_{key}"))
+
+
+_BUCKET_COLORS = {"1–3": "#188038", "4–10": "#4285F4", "11–20": "#F9AB00", "21+": "#BDC1C6"}
+
+
+def position_distribution_chart(df: pd.DataFrame) -> None:
+    if "Date" not in df.columns:
+        return
+    span = (pd.to_datetime(df["Date"]).max() - pd.to_datetime(df["Date"]).min()).days + 1
+    freq, unit = ("W", "week") if span >= 21 else ("D", "day")
+    dist = memo("position_distribution", ga.position_distribution, freq)
+    if dist.empty:
+        return
+    with st.container(border=True):
+        st.markdown(f"**Queries by position range** · per {unit}")
+        st.caption(f"Each query counts once per {unit}, in the range of its average position. "
+                   + ("Weeks with fewer than 7 days of data are left out. " if freq == "W" else "")
+                   + "Growth in the green and blue bands means more queries on page one.")
+        st.echarts_chart(
+            {
+                "dataset": {"source": dist},
+                "legend": {},
+                "tooltip": {"trigger": "axis", "valueFormatter": "%,d"},
+                "grid": {"left": 16, "right": 16, "top": 40, "bottom": 30, "containLabel": True},
+                "xAxis": {"type": "category", "boundaryGap": False},
+                "yAxis": {"type": "value", "name": "Queries", "axisLabel": {"formatter": "compact"}},
+                "series": [
+                    {"type": "line", "name": f"Position {b}", "stack": "queries", "areaStyle": {},
+                     "showSymbol": False, "color": color, "encode": {"x": "Date", "y": b}}
+                    for b, color in _BUCKET_COLORS.items()
+                ],
+            },
+            height=320,
+            alt=f"Number of queries in positions 1-3, 4-10, 11-20 and 21+ per {unit}",
+        )
 
 
 def render_queries(df: pd.DataFrame) -> None:
     if "Query" not in df.columns:
         st.info("Add the Query dimension and get the data again to see query reports.", icon=":material/info:")
         return
+    split = comparison_settings(df)
     perf_tab, changes_tab, pos_tab, cannib_tab = st.tabs([
         ":material/bubble_chart: Performance", ":material/swap_vert: Traffic changes",
         ":material/leaderboard: Position changes", ":material/call_split: Cannibalization",
@@ -691,6 +979,8 @@ def render_queries(df: pd.DataFrame) -> None:
         })
         with st.container(border=True):
             st.markdown("**CTR vs position** · top 500 queries by clicks, bubble size = clicks")
+            st.caption(f"Dashed lines: site CTR ({s['CTR']:.2%}) and position 10 (end of page one). "
+                       "Bottom-left: ranking on page one but rarely clicked, check title and snippet.")
             st.echarts_chart(
                 {
                     "dataset": {"source": data},
@@ -705,16 +995,24 @@ def render_queries(df: pd.DataFrame) -> None:
                         "type": "scatter", "itemStyle": {"opacity": 0.7},
                         "encode": {"x": "CTR %", "y": "Position",
                                    "tooltip": ["Query", "Clicks", "Impressions", "CTR %", "Position"]},
+                        "markLine": {
+                            "silent": True, "symbol": "none", "label": {"formatter": "{b}"},
+                            "lineStyle": {"type": "dashed", "color": "#5F6368"},
+                            "data": [{"name": "Site CTR", "xAxis": round(s["CTR"] * 100, 2)},
+                                     {"name": "Position 10", "yAxis": 10}],
+                        },
                     }],
                 },
                 height=460,
                 alt="CTR versus average position for the top queries, bubble size is clicks",
             )
-        show_table(queries, alt="All queries with clicks, impressions, CTR and position", height=420)
+        position_distribution_chart(df)
+        show_table(queries, alt="All queries with clicks, impressions, CTR and position", height=420,
+                   details=("Query", "queries"))
     with changes_tab:
-        render_period_changes(df, "Query", "queries")
+        render_period_changes(df, "Query", "queries", split)
     with pos_tab:
-        render_position_changes(df, "Query", "queries")
+        render_position_changes(df, "Query", "queries", split)
     with cannib_tab:
         if "Page" not in df.columns:
             st.info("Add the Page dimension to find queries that rank with more than one URL.",
@@ -741,19 +1039,55 @@ def render_pages(df: pd.DataFrame) -> None:
     if "Page" not in df.columns:
         st.info("Add the Page dimension and get the data again to see page reports.", icon=":material/info:")
         return
-    all_tab, best_tab, changes_tab = st.tabs([
-        ":material/list: All pages", ":material/star: Best pages", ":material/swap_vert: Traffic changes",
+    split = comparison_settings(df)
+    all_tab, best_tab, opp_tab, changes_tab, pos_tab = st.tabs([
+        ":material/list: All pages", ":material/star: Best pages", ":material/lightbulb: Opportunities",
+        ":material/swap_vert: Traffic changes", ":material/leaderboard: Position changes",
     ])
     pages, best = memo("best_pages", ga.best_pages)
+    site = ga.summarize(df)
     with all_tab:
-        st.metric("Pages", len(pages), format="%,d", border=True, width="content")
-        show_table(pages, alt="All pages with clicks, impressions, CTR and position", height=480)
+        with st.grid(4, gap="small", min_column_width=160):
+            st.metric("Pages", len(pages), format="%,d", border=True)
+            st.metric("Pages with clicks", int((pages["Clicks"] > 0).sum()), format="%,d", border=True)
+            st.metric("CTR", site["CTR"], format="percent", border=True)
+            st.metric("Average position", site["Position"], format="%.1f", border=True)
+        top = pages.head(15).sort_values("Clicks")
+        with st.container(border=True):
+            st.markdown("**Top 15 pages by clicks**")
+            st.echarts_chart(
+                {
+                    "dataset": {"source": pd.DataFrame({"Page": top["Page"].map(short_label),
+                                                        "Clicks": top["Clicks"]})},
+                    "tooltip": {"trigger": "axis", "valueFormatter": "%,d"},
+                    "grid": {"left": 8, "right": 24, "top": 10, "bottom": 10, "containLabel": True},
+                    "xAxis": {"type": "value"},
+                    "yAxis": {"type": "category", "axisLabel": {"width": 320, "overflow": "truncate"}},
+                    "series": [{"type": "bar", "encode": {"y": "Page", "x": "Clicks"}, "color": "#4285F4"}],
+                },
+                height=60 + 24 * len(top),
+                alt="Pages with the most clicks",
+            )
+        show_table(pages, alt="All pages with clicks, impressions, CTR, position and number of queries",
+                   height=480, details=("Page", "pages"))
     with best_tab:
         st.caption("Pages with CTR above the site average, more clicks and impressions than the "
                    "average page, and an average position in the top 10.")
-        show_table(best, alt="Best performing pages")
+        show_table(best, alt="Best performing pages", details=("Page", "best"))
+    with opp_tab:
+        lo, hi = st.slider("Average position", 1, 50, (4, 20), key="opp_pages_pos",
+                           help="Pages just outside the top results are usually the easiest to improve.")
+        opp = ga.opportunity_pages(pages, site["CTR"], (lo, hi))
+        st.caption(
+            f"Pages ranking {lo}–{hi} with at least as many impressions as the median page and a CTR below the "
+            f"site's ({site['CTR']:.2%}). **Potential clicks** = extra clicks at the site CTR: improve "
+            "title and meta description, or the ranking."
+        )
+        show_table(opp, alt="Pages with many impressions and a low CTR", details=("Page", "opp"))
     with changes_tab:
-        render_period_changes(df, "Page", "pages")
+        render_period_changes(df, "Page", "pages", split)
+    with pos_tab:
+        render_position_changes(df, "Page", "pages", split)
 
 
 def render_page_optimization(df: pd.DataFrame) -> None:
@@ -867,9 +1201,41 @@ def render_grouper(df: pd.DataFrame) -> None:
         show_table(sel, alt="Queries in the selected group")
 
 
+def _detail_body(dim: str, value: str) -> None:
+    df = st.session_state.df
+    if df is None or dim not in df.columns:
+        st.info("The data changed, close this panel.", icon=":material/info:")
+        return
+    rows = df[df[dim] == value]
+    st.markdown(f"[{value}]({value})" if dim == "Page" else f"### {value}")
+    daily = ga.daily_series(rows) if "Date" in rows.columns and not rows.empty else None
+    kpi_row(ga.summarize(rows), spark=daily,
+            helps={m: "Sum of the table rows for this " + dim.lower() for m in ga.METRICS})
+    if daily is not None and len(daily) > 1:
+        with st.container(border=True):
+            trend_chart(daily, alt=f"Daily clicks, impressions, CTR and position for this {dim.lower()}",
+                        height=300)
+    other = "Page" if dim == "Query" else "Query"
+    if other in rows.columns:
+        related = ga.aggregate(rows, other).sort_values("Clicks", ascending=False)
+        st.markdown(f"**{'Pages ranking for this query' if other == 'Page' else 'Queries of this page'}** "
+                    f"({len(related):,})")
+        show_table(related, alt=f"{other}s related to the selected {dim.lower()}", height=360)
+    for extra in ("Device", "Country"):
+        if extra in rows.columns:
+            st.markdown(f"**By {extra.lower()}**")
+            show_table(ga.aggregate(rows, extra).sort_values("Clicks", ascending=False),
+                       alt=f"Performance of the selected {dim.lower()} by {extra.lower()}")
+
+
+def open_detail(dim: str, value: str) -> None:
+    icon = ":material/search:" if dim == "Query" else ":material/description:"
+    st.dialog(f"{dim} details", width="large", position="right", icon=icon)(_detail_body)(dim, value)
+
+
 def render_performance(service, site: str, request: dict | None) -> None:
     if request:
-        run_fetch(service, site, request)
+        run_fetch(service, site, request, service_factory=lambda: api.build_service(credentials))
 
     df = st.session_state.df
     meta = st.session_state.meta
@@ -889,15 +1255,20 @@ def render_performance(service, site: str, request: dict | None) -> None:
     st.caption(
         f"{meta['site']} · {meta['search_type_label']} · {meta['start']} → {meta['end']} · "
         f"{', '.join(meta['dimensions'])} · {meta['rows']:,} rows"
-        + (f" · Filters: {'; '.join(filters)}" if filters else "")
         + (" · final data only" if not meta["fresh"] else "")
     )
+    if filters:
+        st.warning(
+            "Data downloaded with filters, so totals are lower than the unfiltered Search Console "
+            "chart: " + " · ".join(f"**{f}**" for f in filters),
+            icon=":material/filter_alt:",
+        )
     section = st.segmented_control(
         "Report", list(SECTIONS), default="Overview", required=True, key="section",
         format_func=lambda s: f"{SECTIONS[s]} {s}", label_visibility="collapsed",
     )
     if section == "Overview":
-        render_overview(df, st.session_state.totals_df)
+        render_overview(df, st.session_state.totals_df, st.session_state.prev_totals_df, meta)
     elif section == "Queries":
         render_queries(df)
     elif section == "Pages":
@@ -906,6 +1277,10 @@ def render_performance(service, site: str, request: dict | None) -> None:
         render_page_optimization(df)
     else:
         render_grouper(df)
+
+    detail = st.session_state.pop("detail_request", None)
+    if detail is not None:
+        open_detail(*detail)
 
 
 def render_url_inspection(service, site: str) -> None:
