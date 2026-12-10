@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from typing import Any, Callable
 
@@ -118,6 +120,7 @@ def fetch_rows(
     search_type: str, filters: dict, filter_lists: dict,
     row_limit: int | None = None, fresh_data: bool = True,
     on_progress: Callable[[float, str], object] | None = None,
+    service_factory: Callable[[], Any] | None = None, workers: int = 1,
 ) -> pd.DataFrame:
     """Download performance rows.
 
@@ -126,6 +129,9 @@ def fetch_rows(
     returns far more long-tail rows than a single request, because the
     API caps rows per request and per day. The day is always kept as a
     Date column so the data can be charted and compared over time.
+
+    With service_factory and workers > 1 the days are downloaded in
+    parallel, each thread with its own service from service_factory().
     """
     common: dict[str, Any] = dict(search_type=search_type, filters=filters, filter_lists=filter_lists,
                   fresh_data=fresh_data)
@@ -137,24 +143,55 @@ def fetch_rows(
         return df
 
     day_dims = dimensions if "Date" in dimensions else ["Date", *dimensions]
-    frames = []
-    total_days = (end - start).days + 1
-    total_rows = 0
-    for i in range(total_days):
-        day = start + timedelta(days=i)
-        start_row = 0
+    days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+
+    def fetch_day(svc, day: date) -> list[pd.DataFrame]:
+        frames, start_row = [], 0
         while True:
             body = build_request_body(day, day, day_dims, start_row=start_row, **common)
-            rows = query(service, site_url, body)
+            rows = query(svc, site_url, body)
             if not rows:
                 break
             frames.append(rows_to_dataframe(rows, day_dims))
             start_row += len(rows)
-            total_rows += len(rows)
             if len(rows) < API_ROW_LIMIT:
                 break
+        return frames
+
+    by_day: dict[date, list[pd.DataFrame]] = {}
+    total_rows = 0
+
+    def done(day: date, frames: list[pd.DataFrame]) -> None:
+        nonlocal total_rows
+        by_day[day] = frames
+        total_rows += sum(len(f) for f in frames)
         if on_progress:
-            on_progress((i + 1) / total_days, f"{day:%Y-%m-%d} · {total_rows:,} rows")
+            on_progress(len(by_day) / len(days), f"{len(by_day):,} of {len(days):,} days · {total_rows:,} rows")
+
+    if service_factory is None or workers <= 1 or len(days) == 1:
+        for day in days:
+            done(day, fetch_day(service, day))
+    else:
+        # googleapiclient services (httplib2) are not thread-safe: one per thread
+        local = threading.local()
+
+        def worker(day: date) -> list[pd.DataFrame]:
+            if not hasattr(local, "service"):
+                local.service = service_factory()
+            return fetch_day(local.service, day)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(worker, day): day for day in days}
+            try:
+                # Progress is reported from the calling thread (Streamlit needs it)
+                for future in as_completed(futures):
+                    done(futures[future], future.result())
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+
+    frames = [f for day in days for f in by_day.get(day, [])]
     if not frames:
         return rows_to_dataframe([], day_dims)
     return pd.concat(frames, ignore_index=True)
@@ -176,6 +213,12 @@ def fetch_property_totals(
         aggregation_type=aggregation, fresh_data=fresh_data,
     )
     return rows_to_dataframe(query(service, site_url, body), ["Date"])
+
+
+def previous_range(start: date, end: date) -> tuple[date, date]:
+    """The same number of days right before [start, end]."""
+    n = (end - start).days + 1
+    return start - timedelta(days=n), start - timedelta(days=1)
 
 
 # ---------------------------------------------------------------------------
