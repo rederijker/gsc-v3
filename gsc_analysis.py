@@ -56,6 +56,79 @@ def daily_series(df: pd.DataFrame) -> pd.DataFrame:
     return daily
 
 
+GRANULARITIES = {"Daily": "D", "Weekly": "W", "Monthly": "M"}
+
+
+def period_start(dates: pd.Series, freq: str) -> pd.Series:
+    """First day ("YYYY-MM-DD") of the day / ISO week (Monday) / month of each date."""
+    dt = pd.to_datetime(dates)
+    if freq == "W":
+        dt = dt - pd.to_timedelta(dt.dt.day_of_week, unit="D")
+    elif freq == "M":
+        dt = dt.dt.to_period("M").dt.start_time
+    return dt.dt.strftime("%Y-%m-%d")
+
+
+def resample(daily: pd.DataFrame, freq: str) -> pd.DataFrame:
+    """Daily rows (Date + metrics) rolled up by day, week or month.
+
+    Clicks and impressions are summed, CTR recomputed and position
+    impression-weighted. "Days" is how many days of data each bucket
+    holds, so partial first/last weeks or months can be spotted.
+    """
+    work = daily[["Date", "Clicks", "Impressions", "Position"]].copy()
+    work["Date"] = period_start(work["Date"], freq)
+    out = aggregate(work, "Date")
+    days = work.groupby("Date").size().rename("Days").reset_index()
+    out = out.merge(days, on="Date").sort_values("Date").reset_index(drop=True)
+    out["Complete"] = out["Days"] >= _expected_days(out["Date"], freq)
+    return out
+
+
+def _expected_days(period_starts: pd.Series, freq: str) -> list[int]:
+    """Days in each bucket of a full period (1, 7 or the days of the month)."""
+    if freq == "W":
+        return [7] * len(period_starts)
+    if freq == "M":
+        return [int(pd.Period(p, "M").days_in_month) for p in period_starts]
+    return [1] * len(period_starts)
+
+
+def shift_dates(df: pd.DataFrame, days: int) -> pd.DataFrame:
+    """Copy of df with the Date column moved forward by `days` days."""
+    out = df.copy()
+    out["Date"] = (pd.to_datetime(out["Date"]) + pd.Timedelta(days=days)).dt.strftime("%Y-%m-%d")
+    return out
+
+
+POSITION_BUCKETS = ["1–3", "4–10", "11–20", "21+"]
+
+
+def position_distribution(df: pd.DataFrame, freq: str = "W") -> pd.DataFrame:
+    """How many queries rank in positions 1-3, 4-10, 11-20 and 21+ per period.
+
+    Each query's position is its impression-weighted average within the
+    period. Incomplete periods at the edges (a week with fewer than 7
+    days of data) are dropped, as they would show a false dip.
+    """
+    if "Date" not in df.columns or "Query" not in df.columns or df.empty:
+        return pd.DataFrame(columns=["Date", *POSITION_BUCKETS])
+    work = df[["Date", "Query", "Clicks", "Impressions", "Position"]].copy()
+    work["Period"] = period_start(work["Date"], freq)
+    if freq != "D":
+        days = work.groupby("Period")["Date"].nunique()
+        expected = pd.Series(_expected_days(pd.Series(days.index), freq), index=days.index)
+        work = work[work["Period"].isin(days[days >= expected].index)]
+    per_query = aggregate(work.drop(columns="Date"), ["Period", "Query"])
+    per_query = per_query[per_query["Impressions"] > 0]
+    per_query["Bucket"] = pd.cut(per_query["Position"], [0, 3.5, 10.5, 20.5, float("inf")],
+                                 labels=POSITION_BUCKETS)
+    counts = (per_query.groupby(["Period", "Bucket"], observed=False).size()
+              .unstack(fill_value=0).reindex(columns=POSITION_BUCKETS, fill_value=0))
+    counts.columns = list(counts.columns)
+    return counts.reset_index().rename(columns={"Period": "Date"})
+
+
 def filter_rows(
     df: pd.DataFrame,
     *,
@@ -114,9 +187,28 @@ def split_periods(start: date, end: date) -> Periods:
     return Periods(start, first_end, second_start, end, half, skipped)
 
 
-def compare_periods(df: pd.DataFrame, key: str) -> tuple[pd.DataFrame, dict] | None:
-    """Compare the first and second half of the loaded date range for each `key`.
+def split_at(start: date, end: date, split_date: date) -> Periods | None:
+    """Equal windows before and after `split_date` (e.g. an update or a migration).
 
+    Period B starts on split_date. Both periods get N days, where N is the
+    largest window that fits on both sides, so clicks stay comparable.
+    Returns None when split_date leaves no day on one side.
+    """
+    before = (split_date - start).days
+    after = (end - split_date).days + 1
+    n = min(before, after)
+    if n < 1:
+        return None
+    return Periods(split_date - timedelta(days=n), split_date - timedelta(days=1),
+                   split_date, split_date + timedelta(days=n - 1), n, None)
+
+
+def compare_periods(df: pd.DataFrame, key: str,
+                    split_date: date | None = None) -> tuple[pd.DataFrame, dict] | None:
+    """Compare two periods of the loaded data for each `key`.
+
+    Without split_date: first vs second half of the date range. With it:
+    the N days before vs the N days from split_date on (see split_at).
     Returns (per-entity table, overall summary) or None when there is not
     enough data (needs Date and `key` columns and at least 2 days).
     """
@@ -126,7 +218,9 @@ def compare_periods(df: pd.DataFrame, key: str) -> tuple[pd.DataFrame, dict] | N
     start, end = dates.min(), dates.max()
     if (end - start).days < 1:
         return None
-    p = split_periods(start, end)
+    p = split_at(start, end, split_date) if split_date else split_periods(start, end)
+    if p is None:
+        return None
     first = df[(dates >= p.first_start) & (dates <= p.first_end)]
     second = df[(dates >= p.second_start) & (dates <= p.second_end)]
 
@@ -227,6 +321,10 @@ def cannibalization(df: pd.DataFrame, min_impressions: int = 0) -> tuple[pd.Data
 def best_pages(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Pages above the site's CTR, average clicks and impressions, ranking in top 10."""
     pages = aggregate(df, "Page")
+    if "Query" in df.columns:
+        pages = pages.merge(
+            df.groupby("Page", as_index=False).agg(Queries=("Query", "nunique")), on="Page", how="left"
+        )
     site = summarize(df)
     best = pages[
         (pages["CTR"] > site["CTR"])
@@ -235,6 +333,23 @@ def best_pages(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
         & (pages["Position"] < 10)
     ].sort_values("Clicks", ascending=False)
     return pages.sort_values("Clicks", ascending=False), best
+
+
+def opportunity_pages(pages: pd.DataFrame, site_ctr: float,
+                      position_range: tuple[float, float] = (4, 20)) -> pd.DataFrame:
+    """Pages close to the top with lots of impressions but a CTR below the site's.
+
+    `pages` is the output of best_pages()[0]. Sorted by the clicks the page
+    would gain at the site CTR ("Potential_Clicks"), a rough upside estimate.
+    """
+    lo, hi = position_range
+    opp = pages[
+        pages["Position"].between(lo, hi)
+        & (pages["Impressions"] >= pages["Impressions"].median())
+        & (pages["CTR"] < site_ctr)
+    ].copy()
+    opp["Potential_Clicks"] = (opp["Impressions"] * site_ctr - opp["Clicks"]).round()
+    return opp.sort_values("Potential_Clicks", ascending=False).reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
